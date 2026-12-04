@@ -14,6 +14,7 @@ export class BookmarksUI {
     onCloseModal,
     onFocusTerminal,
     onShowToast,
+    onBookmarksChange,
   }) {
     this.settingsManager = settingsManager;
     this.addressInput = addressInput;
@@ -26,6 +27,7 @@ export class BookmarksUI {
     this.onCloseModal = onCloseModal || (() => {});
     this.onFocusTerminal = onFocusTerminal || (() => {});
     this.onShowToast = onShowToast || (() => {});
+    this.onBookmarksChange = onBookmarksChange || (() => {});
 
     this.initEventListeners();
   }
@@ -122,6 +124,7 @@ export class BookmarksUI {
       opt.textContent = `${bm.name} (${bm.address})`;
       this.bookmarksSelect.appendChild(opt);
     });
+    this.onBookmarksChange();
   }
 
   renderBookmarkList() {

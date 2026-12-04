@@ -24,7 +24,8 @@ export class ImeController {
 
     // Click on terminal container focuses IME input
     if (this.terminalContainer) {
-      this.terminalContainer.addEventListener('click', () => {
+      this.terminalContainer.addEventListener('click', (e) => {
+        if (e.target?.closest?.('#welcome-connect-bar')) return;
         this.focusTerminal(true);
       });
     }
@@ -45,6 +46,8 @@ export class ImeController {
         e.target.closest('#waterball-modal') ||
         e.target.closest('#user-tag-modal') ||
         e.target.closest('#article-monitor-modal') ||
+        e.target.closest('#welcome-connect-bar') ||
+        e.target.closest('#quick-connect-popover') ||
         e.target.closest('#toolbar') ||
         e.target.closest('#tab-bar')
       ) {

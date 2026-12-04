@@ -742,6 +742,9 @@ export class ConnectionController {
       if (!matchedBm && isWs && host === 'ws.ptt.cc') {
         matchedBm = credBookmarks.find((b) => bookmarkAddress(b).host === 'ptt.cc');
       }
+      if (!matchedBm && isWs && host === 'ws.ptt2.cc') {
+        matchedBm = credBookmarks.find((b) => bookmarkAddress(b).host === 'ptt2.cc');
+      }
       if (!matchedBm && host) {
         matchedBm = credBookmarks.find((b) => typeof b.address === 'string' && b.address.length > 0 && (b.address.includes(host) || host.includes(b.address)));
       }

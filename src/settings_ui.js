@@ -163,7 +163,7 @@ export class SettingsUI {
           const res = await this.updateChecker.checkUpdate();
           if (res.hasUpdate) {
             updateStatusMsg.className = 'update-status-msg has-new';
-            updateStatusMsg.innerHTML = `🎉 發現新版本 <strong>${res.latestVersion}</strong>！<br><a href="${res.releaseUrl}" target="_blank" style="color:inherit;text-decoration:underline;margin-top:4px;display:inline-block;">👉 前往 GitHub 下載安裝包 (${res.publishedAt})</a>`;
+            updateStatusMsg.innerHTML = `🎉 發現新版本 <strong>${res.latestVersion}</strong>！<br><a href="${res.releaseUrl}" target="_blank" class="update-status-link">👉 前往 GitHub 下載安裝包${res.publishedAt ? ` (${res.publishedAt})` : ''}</a>`;
             this.updateModal?.show(res, { force: true });
           } else {
             updateStatusMsg.className = 'update-status-msg';

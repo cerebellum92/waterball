@@ -11,6 +11,8 @@
     "clipboard-manager:allow-write-text",
     "clipboard-manager:allow-read-image",
     "clipboard-manager:allow-write-image",
-    "notification:default"
+    "notification:default",
+    "updater:default",
+    "process:default"
   ]
 }

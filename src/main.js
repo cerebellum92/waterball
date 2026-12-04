@@ -38,6 +38,7 @@ import { articleMonitorManager, normalizePttArticleUrl } from './article_monitor
 import { articleMonitorUI } from './article_monitor_ui.js';
 import { ShortcutsModal } from './shortcuts_modal.js';
 import { FloatingNavDock, computeWindowFitInnerSize } from './floating_nav_dock.js';
+import { QuickConnectUI } from './quick_connect_ui.js';
 import { TOOLBAR_BUTTON_CATALOG, togglePinnedToolbarButton, applyToolbarButtonLayout } from './toolbar_layout.js';
 import { resolveEnv, matchShortcut, getShortcutTooltip } from './shortcuts_config.js';
 
@@ -283,6 +284,7 @@ articleReader.onOpenLiveChat = (article) => {
 };
 
 // 5. Bookmarks UI Controller
+let quickConnectUI = null;
 const bookmarksUI = new BookmarksUI({
   settingsManager,
   addressInput,
@@ -310,6 +312,7 @@ const bookmarksUI = new BookmarksUI({
   onCloseModal: () => settingsUI.close(),
   onFocusTerminal: (force) => imeCtrl.focusTerminal(force),
   onShowToast: showGlobalToast,
+  onBookmarksChange: () => quickConnectUI?.sync(),
 });
 
 // 6. Settings & Blacklist UI Controller
@@ -492,6 +495,78 @@ function syncFloatingNavDock() {
   });
 }
 
+quickConnectUI = new QuickConnectUI({
+  pillEl: document.getElementById('collapsed-connect-pill'),
+  primaryBtnEl: document.getElementById('collapsed-connect-primary-btn'),
+  dotEl: document.getElementById('collapsed-connect-dot'),
+  labelEl: document.getElementById('collapsed-connect-label'),
+  menuBtnEl: document.getElementById('collapsed-connect-menu-btn'),
+  popoverEl: document.getElementById('quick-connect-popover'),
+  welcomeBarEl: document.getElementById('welcome-connect-bar'),
+  welcomeSelectEl: document.getElementById('welcome-connect-select'),
+  welcomeAddrEl: document.getElementById('welcome-connect-addr'),
+  welcomeBtnEl: document.getElementById('welcome-connect-btn'),
+  welcomeDismissEl: document.getElementById('welcome-connect-dismiss'),
+  getState: () => {
+    const activeTab = tabManager.getActiveTab();
+    const rawAddr = addressInput?.value?.trim() || activeTab?.address || getDefaultAddress();
+    return {
+      tabId: activeTab?.id || null,
+      status: activeTab?.status || 'disconnected',
+      hasConnectedOnce: Boolean(activeTab?.hasConnectedOnce),
+      address: rawAddr,
+      bookmarks: settingsManager.bookmarks || [],
+      isCollapsed: document.body.classList.contains('toolbar-collapsed'),
+      isSplit: Boolean(tabManager.isSplit),
+      isMobile: document.body.classList.contains('is-mobile'),
+    };
+  },
+  onConnect: () => {
+    imeCtrl.focusTerminal(true);
+    connectionCtrl.connect();
+  },
+  onDisconnect: () => {
+    connectionCtrl.disconnect();
+  },
+  onSelectBookmark: (bm, { connect = false } = {}) => {
+    if (!bm) return;
+    if (addressInput) addressInput.value = bm.address;
+    if (encodingSelect) encodingSelect.value = bm.encoding || 'big5';
+    const activeTab = tabManager.getActiveTab();
+    if (activeTab && !activeTab.isConnected) {
+      activeTab.address = bm.address;
+      activeTab.encoding = bm.encoding || 'big5';
+      activeTab.bookmarkName = bm.name || null;
+    }
+    quickConnectUI?.sync();
+    updateToolbarMode();
+    if (connect) {
+      if (activeTab?.isConnected) {
+        connectionCtrl.disconnect().then(() => connectionCtrl.connect(bm));
+      } else {
+        connectionCtrl.connect(bm);
+      }
+    }
+  },
+  onExpandAndFocusAddress: () => {
+    setToolbarCollapsed(false, { focusTerminal: false });
+    if (addressInput) {
+      addressInput.focus();
+      addressInput.select?.();
+    }
+  },
+});
+
+addressInput?.addEventListener('input', () => {
+  const activeTab = tabManager.getActiveTab();
+  if (activeTab && activeTab.status === 'disconnected') {
+    activeTab.address = addressInput.value.trim();
+    activeTab.bookmarkName = null;
+  }
+  quickConnectUI?.sync();
+  updateToolbarMode();
+});
+
 updateMouseBrowsingButton(settingsManager.settings.mouseBrowsingEnabled !== false);
 mouseBrowsingBtn?.addEventListener('click', () => {
   const enabled = settingsManager.settings.mouseBrowsingEnabled === false;
@@ -596,6 +671,8 @@ tabManager.onActiveTabChange = (activeTab) => {
   if (addressInput) addressInput.value = activeTab.address;
   if (encodingSelect) encodingSelect.value = activeTab.encoding;
   connectionCtrl.updateToolbarConnectionState(activeTab.status);
+  quickConnectUI.sync();
+  updateToolbarMode();
   syncFloatingNavDock();
 };
 
@@ -799,6 +876,8 @@ function applyPlatformShortcutTooltips() {
 applyPlatformShortcutTooltips();
 applyPinnedToolbarLayout();
 syncFloatingNavDock();
+quickConnectUI.sync();
+updateToolbarMode();
 
 // Window resize handling & Window state persistence
 let windowStateSaveTimer = null;
@@ -932,6 +1011,7 @@ const resizeObserver = new ResizeObserver(() => {
 resizeObserver.observe(terminalContainer);
 
 window.addEventListener('resize', () => {
+  quickConnectUI.closePopover();
   updateToolbarMode();
   resizeActiveTerminals();
   persistWindowState();
@@ -1009,6 +1089,7 @@ function setToolbarCollapsed(collapsed, options = {}) {
     console.warn('Failed to persist toolbar state:', err);
   }
 
+  quickConnectUI.sync();
   updateToolbarMode();
 
   const activeTab = tabManager.getActiveTab();
@@ -1466,7 +1547,13 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
-  // Search Widget handling (searchWidget does NOT swallow other keys; Escape closes it)
+  // Search Widget & Quick-Connect Popover ESC handling (searchWidget does NOT swallow other keys)
+  if (e.key === 'Escape' && quickConnectUI?.isPopoverOpen()) {
+    quickConnectUI.closePopover();
+    e.preventDefault();
+    return;
+  }
+
   if (searchWidget?.isOpen) {
     if (e.key === 'Escape') {
       searchWidget.close();
@@ -1649,6 +1736,23 @@ window.addEventListener('keydown', (e) => {
 
   // 5. BBS Terminal Key Handling & Translation
   const activeTab = tabManager.getActiveTab();
+  if (
+    activeTab &&
+    activeTab.status === 'disconnected' &&
+    !isAnyModalOpen() &&
+    !quickConnectUI?.isPopoverOpen() &&
+    !e.repeat &&
+    e.key === 'Enter' &&
+    !e.ctrlKey &&
+    !e.metaKey &&
+    !e.altKey &&
+    !e.shiftKey &&
+    !e.target?.closest?.('button, a, select, input, textarea')
+  ) {
+    e.preventDefault();
+    connectionCtrl.connect();
+    return;
+  }
   if (!activeTab || !activeTab.isConnected) return;
 
   // Make sure terminal textarea has focus
@@ -1729,7 +1833,7 @@ setTimeout(async () => {
       const updateStatusMsg = document.getElementById('update-status-msg');
       if (updateStatusMsg) {
         updateStatusMsg.className = 'update-status-msg has-new';
-        updateStatusMsg.innerHTML = `🎉 發現新版本 <strong>${res.latestVersion}</strong>！<br><a href="${res.releaseUrl}" target="_blank" style="color:inherit;text-decoration:underline;margin-top:4px;display:inline-block;">👉 前往 GitHub 下載安裝包 (${res.publishedAt})</a>`;
+        updateStatusMsg.innerHTML = `🎉 發現新版本 <strong>${res.latestVersion}</strong>！<br><a href="${res.releaseUrl}" target="_blank" class="update-status-link">👉 前往 GitHub 下載安裝包${res.publishedAt ? ` (${res.publishedAt})` : ''}</a>`;
         updateStatusMsg.classList.remove('hidden');
       }
       // 3. Show update popup modal

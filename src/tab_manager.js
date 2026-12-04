@@ -57,6 +57,7 @@ export class Tab {
     this.address = options.address || getDefaultAddress();
     this.encoding = options.encoding || 'big5';
     this.status = 'disconnected'; // 'disconnected' | 'connecting' | 'connected'
+    this.hasConnectedOnce = false;
     this.unread = false;
     this.bookmarkName = options.bookmarkName || null;
 
@@ -187,7 +188,11 @@ export class TabManager {
     tab.parser.feed('\x1b[1;36m╔═════════════════════════════════════╗\r\n\x1b[0m');
     if (isMac) {
       tab.parser.feed('\x1b[1;36m║\x1b[0m  \x1b[1;33mWaterball (水球)\x1b[0m — 跨平台 BBS 連線終端 (macOS)                         \x1b[1;36m║\r\n\x1b[0m');
-      tab.parser.feed('\x1b[1;36m║\x1b[0m                                                                          \x1b[1;36m║\r\n\x1b[0m');
+    } else {
+      tab.parser.feed('\x1b[1;36m║\x1b[0m  \x1b[1;33mWaterball (水球)\x1b[0m — 跨平台 BBS 連線終端 (Windows / Linux)               \x1b[1;36m║\r\n\x1b[0m');
+    }
+    tab.parser.feed('\x1b[1;36m║\x1b[0m                                                                          \x1b[1;36m║\r\n\x1b[0m');
+    if (isMac) {
       tab.parser.feed('\x1b[1;36m║\x1b[0m  \x1b[1;32m★ 快捷鍵指南 (隨時按 \x1b[1;33mF1\x1b[1;32m 查閱完整清單)：\x1b[0m                                \x1b[1;36m║\r\n\x1b[0m');
       tab.parser.feed('\x1b[1;36m║\x1b[0m    \x1b[1;37m[ ⌘ + K ]\x1b[0m  看板快速跳轉 (中英文板名即時直達)                         \x1b[1;36m║\r\n\x1b[0m');
       tab.parser.feed('\x1b[1;36m║\x1b[0m    \x1b[1;37m[ ⌘ + D ]\x1b[0m  圖文好讀版 (無損長文採集、大圖展開)                       \x1b[1;36m║\r\n\x1b[0m');
@@ -196,8 +201,6 @@ export class TabManager {
       tab.parser.feed('\x1b[1;36m║\x1b[0m    \x1b[1;37m[ ⌘+Shift+X ]\x1b[0m 智慧長推文 (自動分段排版、防冷卻定時發送)              \x1b[1;36m║\r\n\x1b[0m');
       tab.parser.feed('\x1b[1;36m║\x1b[0m    \x1b[1;37m[ F1 ]\x1b[0m     鍵盤快捷鍵一覽表 (完整熱鍵速查手冊)                        \x1b[1;36m║\r\n\x1b[0m');
     } else {
-      tab.parser.feed('\x1b[1;36m║\x1b[0m  \x1b[1;33mWaterball (水球)\x1b[0m — 跨平台 BBS 連線終端 (Windows / Linux)               \x1b[1;36m║\r\n\x1b[0m');
-      tab.parser.feed('\x1b[1;36m║\x1b[0m                                                                          \x1b[1;36m║\r\n\x1b[0m');
       tab.parser.feed('\x1b[1;36m║\x1b[0m  \x1b[1;32m★ 快捷鍵指南 (隨時按 \x1b[1;33mF1\x1b[1;32m 查閱完整清單)：\x1b[0m                                \x1b[1;36m║\r\n\x1b[0m');
       tab.parser.feed('\x1b[1;36m║\x1b[0m    \x1b[1;37m[ Alt + K ]\x1b[0m  看板快速跳轉 (中英文板名即時直達)                        \x1b[1;36m║\r\n\x1b[0m');
       tab.parser.feed('\x1b[1;36m║\x1b[0m    \x1b[1;37m[ F2 ]\x1b[0m       圖文好讀版 (無損長文採集、大圖展開)                      \x1b[1;36m║\r\n\x1b[0m');
@@ -561,6 +564,9 @@ export class TabManager {
     const tab = this.getTabById(tabId);
     if (tab) {
       tab.status = status;
+      if (status === 'connected') {
+        tab.hasConnectedOnce = true;
+      }
       if (status === 'connected' || status === 'connecting') {
         const bmName = tab.bookmarkName || resolveBookmarkName(tab.address, settingsManager?.bookmarks);
         if (bmName) {

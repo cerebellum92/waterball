@@ -93,8 +93,17 @@
         </button>
 
         <div id="status-indicator">
-          <span id="status-dot"></span>
-          <span id="status-text">未連線</span>
+          <span class="status-standard-view">
+            <span id="status-dot"></span>
+            <span id="status-text">未連線</span>
+          </span>
+          <div id="collapsed-connect-pill" class="collapsed-connect-pill" data-state="disconnected">
+            <button type="button" id="collapsed-connect-primary-btn" class="collapsed-connect-primary" title="立即連線">
+              <span id="collapsed-connect-dot" class="status-dot"></span>
+              <span id="collapsed-connect-label" class="collapsed-connect-label">連線</span>
+            </button>
+            <button type="button" id="collapsed-connect-menu-btn" class="collapsed-connect-caret" title="切換目標站台或管理連線" aria-label="切換目標站台或管理連線" aria-haspopup="menu" aria-expanded="false">▾</button>
+          </div>
         </div>
       </div>
     </div>
@@ -113,6 +122,21 @@
       ></textarea>
     </div>
     <div id="floating-nav-dock" class="floating-nav-dock hidden" aria-label="滑鼠快捷導覽列"></div>
+    <div id="welcome-connect-bar" class="welcome-connect-bar hidden" role="region" aria-label="快速連線控制列">
+      <div class="welcome-connect-target">
+        <span class="welcome-connect-prefix">目標站台</span>
+        <select id="welcome-connect-select" class="welcome-connect-select" aria-label="選擇連線站台"></select>
+        <span id="welcome-connect-addr" class="welcome-connect-addr"></span>
+      </div>
+      <div class="welcome-connect-actions">
+        <button type="button" id="welcome-connect-btn" class="welcome-connect-btn">
+          <span class="welcome-connect-btn-text">立即連線</span>
+          <kbd class="welcome-connect-kbd">Enter</kbd>
+        </button>
+        <button type="button" id="welcome-connect-dismiss" class="welcome-connect-dismiss" title="暫時隱藏此提示列" aria-label="暫時隱藏此提示列">✕</button>
+      </div>
+    </div>
+    <div id="quick-connect-popover" class="quick-connect-popover hidden" role="menu" aria-label="快速連線站台選單"></div>
   </div>
 
   <!-- Settings Modal (設定中心彈窗) -->
@@ -545,7 +569,7 @@
             <div class="about-hero">
               <div class="about-logo">💧</div>
               <div class="about-title">Waterball (水球)</div>
-              <div class="about-ver" id="about-app-ver">版本 v0.1.13 &bull; 開源授權 GPL-3.0</div>
+              <div class="about-ver" id="about-app-ver">版本 v0.1.14 &bull; 開源授權 GPL-3.0</div>
               <div class="about-desc" id="about-app-desc">
                 新世代跨平台 BBS 終端連線客戶端 (macOS / Windows / Linux / Chromebook)
                 <br>
@@ -1363,7 +1387,7 @@
         <div class="update-version-card">
           <div>
             <div class="update-ver-label">目前版本</div>
-            <div id="update-modal-current-ver" class="update-ver-tag current">v0.1.13</div>
+            <div id="update-modal-current-ver" class="update-ver-tag current">v0.1.14</div>
           </div>
           <div class="update-ver-arrow">➔</div>
           <div>
@@ -1374,6 +1398,16 @@
         <div id="update-modal-date" class="update-modal-date"></div>
         <div class="update-modal-section-title">✨ 本次更新修正與新功能：</div>
         <div id="update-modal-notes" class="update-notes-box"></div>
+        <div id="update-modal-progress-wrap" class="update-progress-wrap hidden">
+          <div class="update-progress-header">
+            <span id="update-modal-progress-text" class="update-progress-text">準備下載更新...</span>
+            <span id="update-modal-progress-pct" class="update-progress-pct">0%</span>
+          </div>
+          <div class="update-progress-bar">
+            <div id="update-modal-progress-fill" class="update-progress-fill"></div>
+          </div>
+        </div>
+        <div id="update-modal-error" class="update-modal-error hidden"></div>
       </div>
       <div class="modal-footer update-modal-footer">
         <label class="update-skip-label">
@@ -1382,6 +1416,7 @@
         </label>
         <div class="update-modal-actions">
           <button type="button" id="update-modal-dismiss-btn" class="btn-secondary update-modal-btn">稍後再說</button>
+          <button type="button" id="update-modal-manual-btn" class="btn-secondary update-modal-btn hidden">改用手動下載 ↗</button>
           <button type="button" id="update-modal-download-btn" class="btn-primary update-modal-btn update-modal-btn-primary">立即前往下載 ↗</button>
         </div>
       </div>
