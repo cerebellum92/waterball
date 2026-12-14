@@ -459,7 +459,7 @@ export class TermView {
   getRowMetadata(r, screenState = this.getBbsState()) {
     this.rowMetadataCache ||= new Map();
     const text = this.getRowText(r);
-    const pushContext = screenState === 'reading' ? this.getLogicalPush(r) : null;
+    const pushContext = (screenState === 'reading' && r >= 0 && r < this.buf.rows - 1) ? this.getLogicalPush(r) : null;
     const key = JSON.stringify([blacklistManager.revision, screenState, text, pushContext]);
     const cached = this.rowMetadataCache.get(r);
     if (cached?.key === key) return cached;
@@ -468,7 +468,7 @@ export class TermView {
     if (r > 0 && r < this.buf.rows - 1 && screenState === 'article-list') {
       const match = text.match(/^\s*(?:[>●○◎☆★]\s*)?(?:\d+|[★*])\s+(?:[+爆Mm~!Xx\d\s]+)?\s*\d{1,2}\/\d{1,2}\s+([a-zA-Z][a-zA-Z0-9_]{1,11})(?=\s|$)(.*)$/);
       if (match) { author = match[1]; content = match[2]; }
-    } else if (r > 0 && r < this.buf.rows - 1 && screenState === 'reading') {
+    } else if (r >= 0 && r < this.buf.rows - 1 && screenState === 'reading') {
       if (pushContext) { author = pushContext.author; content = pushContext.content; isPush = true; }
       else {
         const title = text.match(/^標題(?:\s*[:：]\s*|\s+)(.*)$/);
@@ -488,14 +488,14 @@ export class TermView {
   getLogicalPush(row) {
     // Only inherit an author across visibly full, indented continuation rows.
     const continuation = r => {
-      if (r <= 1 || r >= this.buf.rows - 1) return false;
+      if (r <= 0 || r >= this.buf.rows - 1) return false;
       const previous = this.buf.lines[r - 1];
       const tail = previous?.[this.buf.cols - 1];
       return Boolean(tail && (tail.isTrailByte || /\S/.test(tail.ch || '')) && /^ {2,}\S/.test(this.getRowText(r)));
     };
     let start = row;
     while (continuation(start)) start--;
-    const match = this.getRowText(start).match(/^([推噓→])\s+([a-zA-Z][a-zA-Z0-9_]{1,11})\s*[:：](.*)$/);
+    const match = this.getRowText(start).match(/^\s*([推噓→])\s+([a-zA-Z][a-zA-Z0-9_]{1,11})\s*[:：](.*)$/);
     if (!match) return null;
     let content = match[3];
     for (let next = start + 1; continuation(next); next++) content += this.getRowText(next).trimStart();
@@ -591,7 +591,11 @@ export class TermView {
     if (/看板列表|討論區列表|个人定制区|板板列表|我的最愛|分類看板/.test(top) || /^\s*(?:選擇看板|看板列表|我的最愛|分類看板)(?:\s|$)/.test(lastRow)) return 'board-list';
     if (/好朋友列表|使用者列表|休閒聊天/.test(top)) return 'friend-list';
     if (/處理信箋選單|電子郵件|邮件选单/.test(top) || /^\s*(?:鴻雁往返|信件列表)(?:\s|$)/.test(lastRow)) return 'mail-list';
-    if (/閱讀文章|主題閱讀|同作者閱讀|下面還有喔|瀏覽\s+第/.test(bottom)) return 'reading';
+    const isNativeLiveFooter =
+      /實況(?:中|暫停)?\s+(?:\d{1,2}:)?\d{2}:\d{2}(?:\s+\[\+\d+\])?/.test(lastRow) ||
+      /實況(?:中|暫停|模式)?[^\n]*(?:\[\+\d+\]|\(B\)鈴聲|\(T\/M\/S\)調時|\([←q/v]+\)(?:離開|結束|關閉))/.test(lastRow) ||
+      /要直接進入實況模式看新推文嗎/.test(bottom);
+    if (/閱讀文章|主題閱讀|同作者閱讀|下面還有喔|瀏覽\s+第/.test(bottom) || isNativeLiveFooter) return 'reading';
     if (/主功能表|聊天說話|個人設定|偏好設定列表|工具程式|網路遊樂場|目前\s*[:：]?/.test(top) || /^\s*(?:主功能表|偏好設定列表)(?:\s|\||$)/.test(lastRow)) return 'main-menu';
 
     let boardRows = 0;
