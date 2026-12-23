@@ -2,12 +2,6 @@ name: Test Build (Private Artifacts - No Public Release)
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    paths-ignore:
-      - '**.md'
-      - '.gitignore'
 
 jobs:
   build:

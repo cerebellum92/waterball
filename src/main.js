@@ -39,6 +39,10 @@ import { articleMonitorUI } from './article_monitor_ui.js';
 import { ShortcutsModal } from './shortcuts_modal.js';
 import { FloatingNavDock, computeWindowFitInnerSize } from './floating_nav_dock.js';
 import { QuickConnectUI } from './quick_connect_ui.js';
+import { BoardFilterBar } from './board_filter_bar.js';
+import { savedArticlesManager } from './saved_articles.js';
+import { SavedArticlesModal } from './saved_articles_ui.js';
+import { ArticleParser } from './article_reader.js';
 import { TOOLBAR_BUTTON_CATALOG, togglePinnedToolbarButton, applyToolbarButtonLayout } from './toolbar_layout.js';
 import { resolveEnv, matchShortcut, getShortcutTooltip } from './shortcuts_config.js';
 
@@ -72,6 +76,8 @@ const aidBtn = document.getElementById('aid-btn');
 const exportBtn = document.getElementById('export-btn');
 const paletteBtn = document.getElementById('palette-btn');
 const articleReaderBtn = document.getElementById('article-reader-btn');
+const aiSummaryBtn = document.getElementById('ai-summary-btn');
+const quickSaveArticleBtn = document.getElementById('quick-save-article-btn');
 const liveChatBtn = document.getElementById('live-chat-btn');
 const mouseBrowsingBtn = document.getElementById('mouse-browsing-btn');
 const pushHelperBtn = document.getElementById('push-helper-btn');
@@ -484,6 +490,150 @@ const floatingNavDock = new FloatingNavDock({
   },
 });
 
+let boardFilterBar = null;
+let isSavingTerminalArticle = false;
+
+async function saveCurrentTerminalArticle(targetTab = tabManager.getActiveTab()) {
+  if (articleReader.isOpen && articleReader.currentArticle) {
+    try {
+      const { created, item } = savedArticlesManager.saveArticle(articleReader.currentArticle);
+      showGlobalToast(created ? `🔖 已收藏並儲存離線快照：${item.title}` : `🔖 已更新收藏快照：${item.title}`);
+      articleReader.updateBookmarkButton();
+      return true;
+    } catch (err) {
+      showGlobalToast(`⚠️ ${err?.message || '收藏失敗'}`);
+      return false;
+    }
+  }
+  if (isSavingTerminalArticle || articleReader.isCrawling) {
+    showGlobalToast('正在讀取文章中，請稍候...');
+    return false;
+  }
+  if (!targetTab?.buf) {
+    showGlobalToast('目前沒有可收藏的文章畫面');
+    return false;
+  }
+  const screenLines = articleReader.getScreenLines(targetTab.buf);
+  if (!articleReader.isArticleScreen(screenLines)) {
+    showGlobalToast('請先進入文章閱讀畫面再一鍵收藏（可點「🔖 收藏夾」查看已存文章）');
+    imeCtrl.focusTerminal(true);
+    return false;
+  }
+
+  isSavingTerminalArticle = true;
+  if (quickSaveArticleBtn) quickSaveArticleBtn.disabled = true;
+  try {
+    let fullLines = screenLines;
+    if (targetTab.isConnected) {
+      showGlobalToast('📥 正在擷取完整文章並收藏...');
+      const crawled = await articleReader.crawlFullArticle(targetTab, null, null, {
+        shouldContinue: () => Boolean(targetTab.isConnected && tabManager.getActiveTab() === targetTab),
+      });
+      if (Array.isArray(crawled) && crawled.length > 0) {
+        fullLines = crawled;
+      }
+    }
+    const parsed = ArticleParser.parseLines(fullLines);
+    const { created, item } = savedArticlesManager.saveArticle(parsed, { snapshotLines: fullLines });
+    showGlobalToast(created ? `🔖 已收藏完整文章與離線快照：${item.title}` : `🔖 已更新收藏與離線快照：${item.title}`);
+    articleReader.updateBookmarkButton();
+    imeCtrl.focusTerminal(true);
+    return true;
+  } catch (err) {
+    showGlobalToast(`⚠️ 收藏失敗：${err?.message || err}`);
+    return false;
+  } finally {
+    isSavingTerminalArticle = false;
+    if (quickSaveArticleBtn) quickSaveArticleBtn.disabled = false;
+  }
+}
+
+function openArticleWithAiSummary(targetTab = tabManager.getActiveTab()) {
+  if (articleReader.isOpen) {
+    const card = document.getElementById('reader-ai-summary-card');
+    if (card?.classList.contains('hidden')) {
+      articleReader.toggleSummary();
+    }
+    return true;
+  }
+  if (!targetTab?.buf) {
+    showGlobalToast('目前沒有可分析的文章畫面');
+    return false;
+  }
+  const screenLines = articleReader.getScreenLines(targetTab.buf);
+  if (!articleReader.isArticleScreen(screenLines)) {
+    showGlobalToast('請先進入文章閱讀畫面再產生 AI 懶人包');
+    imeCtrl.focusTerminal(true);
+    return false;
+  }
+  void articleReader.open(targetTab, { autoSummary: true });
+  return true;
+}
+
+const savedArticlesUI = new SavedArticlesModal({
+  manager: savedArticlesManager,
+  onJumpToAid: (query) => {
+    void aidJumpModal.open(query);
+  },
+  onOpenSnapshot: (item) => {
+    articleReader.openSnapshot(item);
+  },
+  onSaveCurrentArticle: () => {
+    void saveCurrentTerminalArticle();
+  },
+  onShowToast: showGlobalToast,
+  onCloseFocusTerminal: () => imeCtrl.focusTerminal(true),
+});
+
+articleReader.isArticleSaved = (article) => savedArticlesManager.isSaved(article);
+articleReader.onJumpToAid = (query) => {
+  void aidJumpModal.open(query);
+};
+articleReader.onToggleBookmark = (article) => {
+  try {
+    const existing = savedArticlesManager.findByArticle(article);
+    if (existing) {
+      savedArticlesManager.remove(existing.id);
+      showGlobalToast(`已取消收藏：${existing.title}`);
+    } else {
+      const { item } = savedArticlesManager.saveArticle(article);
+      showGlobalToast(`🔖 已收藏並儲存離線快照：${item.title}`);
+    }
+  } catch (err) {
+    showGlobalToast(`⚠️ ${err?.message || '收藏操作失敗'}`);
+  }
+};
+savedArticlesManager.onChange(() => {
+  if (articleReader.isOpen) articleReader.updateBookmarkButton();
+});
+
+quickSaveArticleBtn?.addEventListener('click', () => {
+  void saveCurrentTerminalArticle();
+});
+aiSummaryBtn?.addEventListener('click', () => {
+  openArticleWithAiSummary();
+});
+document.getElementById('saved-articles-btn')?.addEventListener('click', () => {
+  savedArticlesUI.open();
+});
+
+boardFilterBar = new BoardFilterBar({
+  barEl: document.getElementById('board-filter-bar'),
+  getActiveTab: () => tabManager.getActiveTab(),
+  getLayoutState: () => ({
+    isSplit: Boolean(tabManager.isSplit),
+    isMobile: document.body.classList.contains('is-mobile'),
+    containerEl: terminalContainer,
+    canvasEl: tabManager.getActiveTab()?.view?.canvas || null,
+  }),
+  connectionCtrl,
+  onShowToast: showGlobalToast,
+  onFocusTerminal: (force) => imeCtrl.focusTerminal(force),
+});
+connectionCtrl.onUserTerminalInput = (tabId, data) => {
+  boardFilterBar?.handleUserTerminalInput?.(tabId, data);
+};
+
 function syncFloatingNavDock() {
   const activeTab = tabManager.getActiveTab();
   floatingNavDock.update({
@@ -493,6 +643,7 @@ function syncFloatingNavDock() {
     containerEl: terminalContainer,
     canvasEl: activeTab?.view?.canvas || null,
   });
+  boardFilterBar?.sync();
 }
 
 quickConnectUI = new QuickConnectUI({
@@ -593,6 +744,13 @@ const contextMenuCtrl = new ContextMenuController({
     showGlobalToast('水球功能維護中，暫停使用');
   },
   onShowToast: showGlobalToast,
+  isArticleScreen: (tab) => Boolean(tab?.buf && articleReader.isArticleScreen(articleReader.getScreenLines(tab.buf))),
+  onSaveArticle: (tab) => {
+    void saveCurrentTerminalArticle(tab);
+  },
+  onAiSummary: (tab) => {
+    openArticleWithAiSummary(tab);
+  },
 });
 
 // Waterball UI Integration (Disabled for v0.1.8 maintenance)
@@ -839,6 +997,9 @@ tabManager.onContextMenu = (info, tab) => {
 
 tabManager.onTabData = (tab) => {
   picketReportModal.handleTabData?.(tab);
+  if (tab === tabManager.getActiveTab()) {
+    boardFilterBar?.scheduleSync?.();
+  }
 };
 
 notificationManager.onTabBadgeTrigger = (tabId) => tabManager.triggerTabBadge(tabId);
@@ -1122,6 +1283,7 @@ floatingExpandBtn?.addEventListener('click', () => {
 
 function isAnyModalOpen() {
   return Boolean(
+    savedArticlesUI?.isOpen() ||
     shortcutsModal?.isOpen() ||
     document.getElementById('monitor-cloud-confirm')?.open ||
     document.getElementById('paste-recovery-dialog')?.open ||
@@ -1421,7 +1583,15 @@ window.addEventListener('keydown', (e) => {
         e.preventDefault();
         return;
       }
-      if (waterballUI?.isOpen()) { waterballUI.close(); e.preventDefault(); return; }
+      if (savedArticlesUI?.isOpen()) {
+    if (e.key === 'Escape') {
+      savedArticlesUI.close();
+      e.preventDefault();
+    }
+    return;
+  }
+
+  if (waterballUI?.isOpen()) { waterballUI.close(); e.preventDefault(); return; }
       if (articleMonitorUI?.isOpen()) { articleMonitorUI.close(); e.preventDefault(); return; }
       if (tabManager?.isTabSwitcherOpen?.()) { tabManager.closeTabSwitcher(); e.preventDefault(); return; }
     }
@@ -1494,6 +1664,14 @@ window.addEventListener('keydown', (e) => {
       } else {
         pushHelper.close();
       }
+      e.preventDefault();
+    }
+    return;
+  }
+
+  if (savedArticlesUI?.isOpen()) {
+    if (e.key === 'Escape') {
+      savedArticlesUI.close();
       e.preventDefault();
     }
     return;

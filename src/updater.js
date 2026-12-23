@@ -1,7 +1,7 @@
 // Update checker against Tauri native updater + GitHub Releases API fallback (cerebellum92/waterball)
 import { isTauri } from './platform.js';
 
-export const CURRENT_VERSION = 'v0.1.15';
+export const CURRENT_VERSION = 'v0.1.16';
 export const REPO_OWNER = 'cerebellum92';
 export const REPO_NAME = 'waterball';
 export const GITHUB_REPO_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}`;

@@ -1,7 +1,7 @@
 // Auto-Login Controller for BBS Sessions (PTT / MapleBBS / Bahamut)
 
-const OTP_PROMPT_REGEX = /請輸入動態驗證碼|請輸入兩階段.*驗證碼|2FA.*驗證碼|兩階段.*驗證碼|動態驗證碼/i;
-const OTP_ERROR_REGEX = /驗證碼錯誤|驗證碼輸入錯誤|驗證失敗|2FA.*(?:錯誤|失敗)|無效的驗證碼/i;
+const OTP_PROMPT_REGEX = /請輸入動態驗證碼|請輸入(?:兩步驟|兩階段|雙重).*驗證碼|(?:2FA|兩步驟|兩階段|雙重).*驗證碼|動態驗證碼/i;
+const OTP_ERROR_REGEX = /驗證碼錯誤|驗證碼輸入錯誤|驗證失敗|(?:2FA|兩步驟|兩階段).*(?:錯誤|失敗)|無效的驗證碼/i;
 const POST_LOGIN_SCREEN_REGEX = /您想刪除其他重複登入的連線嗎|您要刪除以上錯誤嘗試的記錄嗎|歡迎您再度拜訪|歡迎.*拜訪|上次您是在|主功能表|休閒聊天|個人設定區|即時動態|分類看板/i;
 
 export class AutoLoginManager {

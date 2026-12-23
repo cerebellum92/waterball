@@ -153,11 +153,26 @@ export class AidJumpModal {
     // Unicode punctuation/symbols include the real Gossiping ▄ border, box
     // drawing and ellipses; a hand-maintained character list misses these.
     const continuation = /(?:請)?按\s*(?:任意|任何|空白)\s*鍵\s*(?:(?:或是|或)\s*Enter\s*)?繼續[\s\p{P}\p{S}]*$/iu.test(text);
-    const errorPattern = /^(?:[【\[◆※★]\s*)?(?:(?:很抱歉|抱歉|對不起)[，,:：\s]*)?(?:找不到|沒有這個|無此|權限不足|您沒有進入此看板的權限|無法建立或進入看板目錄|無法進入|不能進入|禁止進入|文章不存在|文章已刪除|未達看板.*限制|您(?:的)?(?:登入次數|上站次數|文章數|發文數|劣文數|退文數).*?(?:不足|不符|限制|超過)|您(?:尚未|未通過|不符合).*(?:認證|驗證|資格|門檻|進入))/;
+    const inputOrChoice = line => /^(?:[【\[◆※★]\s*)?(?:請(?:再(?:次)?)?輸入|請選擇|加註意見|您的意見|(?:帳號|密碼)\s*[:：])/.test(line.trim()) ||
+      /[\[（(]\s*[Yy]\s*\/\s*[Nn]\s*[\]）)]\s*[:：]?\s*$/.test(line) ||
+      /^(?:是否|確定要|確認要).*[?？:：]\s*$/.test(line.trim()) ||
+      /確定要儲存變更嗎|確定要放棄填寫嗎|以上資料是否正確|\[Y\/S\]儲存/.test(line);
+    const editorPrompt = line => /Ctrl[-+]X|編輯文章|\^X\s*(?:發表|寄出|存檔)/i.test(line);
+    const unsafePause = rows.some(inputOrChoice) || footer.some(editorPrompt);
+    const errorPattern = /^(?:[【\[◆※★]\s*)?(?:(?:很抱歉|抱歉|對不起)[，,:：\s]*)?(?:找不到|沒有這個|無此|權限不足|您沒有進入此看板的權限|無法建立或進入看板目錄|無法進入|不能進入|禁止進入|文章不存在|文章已刪除|未達看板.*限制|您(?:的)?(?:登入次數|上站次數|文章數|發文數|劣文數|退文數).*?(?:不足|不符|限制|超過)|(?:您|帳號|您的帳號)(?:尚未|未通過|不符合).*(?:認證|驗證|資格|門檻|進入))/;
     // A refusal can be printed above the footer with a generic PASS below it.
     // Inspect the whole screen only for a pause; ordinary article text is not a prompt.
     const error = (continuation ? rows : footer).find(line => errorPattern.test(line.trim()));
-    if (error) return { state: 'error', text: error.trim() };
+    if (error) {
+      const errorText = error.trim();
+      const isStaleAidError = /找不到.*(?:文章代碼|這篇文章)|(?:文章代碼|這篇文章).*找不到|文章不存在|文章已刪除/.test(errorText);
+      const dismissKey = (isStaleAidError && continuation && !unsafePause) ? (/空白/.test(text) ? ' ' : '\r') : null;
+      return {
+        state: 'error',
+        text: errorText,
+        ...(dismissKey ? { dismissKey, signature: rows.join('\n') } : {}),
+      };
+    }
     // PTT do_select / board_cmd_search_global draw at (0, 0), so the active
     // board prompt is normally row 1, not the footer. Follow the cursor across
     // the whole screen; never search arbitrary old rows or accept an input draft.
@@ -165,11 +180,6 @@ export class AidJumpModal {
     let promptRow = cursorRow;
     if (!rows[cursorRow]?.trim() && tab.buf.cur_x === 0 && cursorRow > 0) promptRow--;
     const active = promptRow >= 0 && promptRow < rows.length ? rows[promptRow].trim() : '';
-    const inputOrChoice = line => /^(?:[【\[◆※★]\s*)?(?:請(?:再(?:次)?)?輸入|請選擇|加註意見|您的意見|(?:帳號|密碼)\s*[:：])/.test(line.trim()) ||
-      /[\[（(]\s*[Yy]\s*\/\s*[Nn]\s*[\]）)]\s*[:：]?\s*$/.test(line) ||
-      /^(?:是否|確定要|確認要).*[?？:：]\s*$/.test(line.trim()) ||
-      /確定要儲存變更嗎|確定要放棄填寫嗎|以上資料是否正確|\[Y\/S\]儲存/.test(line);
-    const editorPrompt = line => /Ctrl[-+]X|編輯文章|\^X\s*(?:發表|寄出|存檔)/i.test(line);
     // Top-row search overlays leave the previous menu/list footer intact. An
     // inactive old input hint must not override the current empty input prompt.
     const foreignInput = footer.some(editorPrompt);
@@ -179,7 +189,6 @@ export class AidJumpModal {
     }
     // Policy prose such as「本板僅限…」「閱讀後請確認…」is not an
     // interactive confirmation. Require input grammar or an explicit Y/N choice.
-    const unsafePause = rows.some(inputOrChoice) || footer.some(editorPrompt);
     if (continuation && !unsafePause) return {
       state: 'waiting-enter', text, continueKey: /空白/.test(text) ? ' ' : '\r', signature: rows.join('\n'),
     };
@@ -219,6 +228,7 @@ export class AidJumpModal {
   async waitFor(run, step) {
     const deadline = Math.min(run.deadline, this.now() + this.promptTimeoutMs);
     const preparing = step.from === 'waiting-enter' && step.to === 'navigation-ready';
+    const dismissingError = step.from === 'error-dismiss' && step.to === 'navigation-ready';
     const mayContinue = preparing || (step.from === 'board-input' && step.to === 'article-list');
     const acknowledged = new Set();
     let candidate = null;
@@ -226,7 +236,13 @@ export class AidJumpModal {
       await this.validate(run);
       if (this.now() >= deadline) break;
       const prompt = this.snapshot(run.context.tab);
-      if (prompt.state === 'error') throw new Error(`PTT 拒絕定位：${prompt.text}`);
+      if (prompt.state === 'error') {
+        if (dismissingError && prompt.signature && prompt.signature === step.staleSignature) {
+          await this.sleep(50, run.controller.signal);
+          continue;
+        }
+        throw new Error(`PTT 拒絕定位：${prompt.text}`);
+      }
       if (prompt.state === 'waiting-enter') {
         if (!mayContinue) throw new Error('目前停在非進板步驟的繼續提示；請關閉定位視窗並在終端手動處理');
         if (!acknowledged.has(prompt.signature)) {
@@ -249,7 +265,7 @@ export class AidJumpModal {
           }
         } else candidate = null;
       } else candidate = null;
-      if (preparing && ['main-menu', 'board-list', 'article-list', 'reading', 'board-input', 'aid-input'].includes(prompt.state)) return;
+      if ((preparing || dismissingError) && ['main-menu', 'board-list', 'article-list', 'reading', 'board-input', 'aid-input'].includes(prompt.state)) return;
       if (prompt.state === step.to && (step.to !== 'article-list' || !step.board || detectCurrentBoard(run.context.buffer)?.toLowerCase() === step.board.toLowerCase())) return;
       await this.sleep(50, run.controller.signal);
     }
@@ -267,8 +283,12 @@ export class AidJumpModal {
       if (!this.sendToTab || !this.acquireInput || !this.releaseInput || !this.getSession) throw new Error('安全發送介面未初始化');
       const parsed = this.updateInfo();
       if (!parsed.isValid) throw new Error('請輸入有效的一般文章代碼（M 類型）或 PTT 網址');
-      const initial = this.snapshot(context.tab).state;
-      let steps = initial === 'waiting-enter' ? null : generateJumpPlan({ aid: parsed.aid, targetBoard: parsed.board, currentBoard: detectCurrentBoard(context.buffer), bbsState: initial });
+      const initialSnap = this.snapshot(context.tab);
+      const initial = initialSnap.state;
+      const needsDismissError = initial === 'error' && Boolean(initialSnap.dismissKey);
+      let steps = (initial === 'waiting-enter' || needsDismissError)
+        ? null
+        : generateJumpPlan({ aid: parsed.aid, targetBoard: parsed.board, currentBoard: detectCurrentBoard(context.buffer), bbsState: initial });
       if (!steps && !parsed.board) throw new Error('請指定目標看板後再從繼續畫面開始定位');
       const lease = this.acquireInput(context.tab.id);
       if (!lease) throw new Error('終端機正由其他發送流程使用，請稍後再試');
@@ -277,10 +297,29 @@ export class AidJumpModal {
       run.timer = setTimeout(() => { run.controller.abort(); if (this.run === run) this.updateInfo(); }, this.maxRunMs);
       this.updateInfo();
       if (!steps) {
-        // The user explicitly started navigation on a recognized PASS screen.
-        // Clear it under the same lease, then plan from the actual returned state.
-        await this.waitFor(run, { from: 'waiting-enter', to: 'navigation-ready', board: parsed.board });
-        steps = generateJumpPlan({ aid: parsed.aid, targetBoard: parsed.board, currentBoard: detectCurrentBoard(context.buffer), bbsState: this.snapshot(context.tab).state });
+        if (needsDismissError) {
+          await this.validate(run);
+          const current = this.snapshot(context.tab);
+          if (current.state === 'error' && current.dismissKey) {
+            this.onShowToast('正在清除先前的提示畫面並重新定位…');
+            this.assertRun(run);
+            const dismissed = await this.sendToTab(context.tab.id, current.dismissKey, context.session, lease);
+            if (dismissed === false) throw new Error('傳輸拒絕清除錯誤提示指令');
+            this.assertRun(run);
+            await this.waitFor(run, {
+              from: 'error-dismiss',
+              to: 'navigation-ready',
+              board: parsed.board,
+              staleSignature: current.signature,
+            });
+          }
+          steps = generateJumpPlan({ aid: parsed.aid, targetBoard: parsed.board, currentBoard: detectCurrentBoard(context.buffer), bbsState: this.snapshot(context.tab).state });
+        } else {
+          // The user explicitly started navigation on a recognized PASS screen.
+          // Clear it under the same lease, then plan from the actual returned state.
+          await this.waitFor(run, { from: 'waiting-enter', to: 'navigation-ready', board: parsed.board });
+          steps = generateJumpPlan({ aid: parsed.aid, targetBoard: parsed.board, currentBoard: detectCurrentBoard(context.buffer), bbsState: this.snapshot(context.tab).state });
+        }
       }
       for (const step of steps) {
         await this.validate(run);

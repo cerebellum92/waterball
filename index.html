@@ -51,8 +51,17 @@
         <button id="article-reader-btn" class="tb-btn" title="圖文好讀版 (Cmd+D / F2)">
           <span class="tb-icon">📖</span><span class="tb-label">好讀版</span>
         </button>
+        <button id="ai-summary-btn" class="tb-btn" title="開啟好讀版並自動生成 AI 懶人包">
+          <span class="tb-icon">✨</span><span class="tb-label">懶人包</span>
+        </button>
         <button id="live-chat-btn" class="tb-btn" title="實況推文聊天室 (邊看比賽邊追推文)">
           <span class="tb-icon">📺</span><span class="tb-label">實況</span>
+        </button>
+        <button id="quick-save-article-btn" class="tb-btn" title="一鍵收藏目前文章（自動擷取全文與離線快照）">
+          <span class="tb-icon">📥</span><span class="tb-label">存此文</span>
+        </button>
+        <button id="saved-articles-btn" class="tb-btn" title="開啟文章收藏夾與本機離線快照">
+          <span class="tb-icon">🔖</span><span class="tb-label">收藏夾</span>
         </button>
         <button id="mouse-browsing-btn" class="tb-btn" title="切換滑鼠操作 BBS">
           <span class="tb-icon">🖱️</span><span class="tb-label">滑鼠操作</span>
@@ -122,6 +131,7 @@
       ></textarea>
     </div>
     <div id="floating-nav-dock" class="floating-nav-dock hidden" aria-label="滑鼠快捷導覽列"></div>
+    <div id="board-filter-bar" class="board-filter-bar hidden" role="region" aria-label="看板快速篩選列"></div>
     <div id="welcome-connect-bar" class="welcome-connect-bar hidden" role="region" aria-label="快速連線控制列">
       <div class="welcome-connect-target">
         <span class="welcome-connect-prefix">目標站台</span>
@@ -569,7 +579,7 @@
             <div class="about-hero">
               <div class="about-logo">💧</div>
               <div class="about-title">Waterball (水球)</div>
-              <div class="about-ver" id="about-app-ver">版本 v0.1.15 &bull; 開源授權 GPL-3.0</div>
+              <div class="about-ver" id="about-app-ver">版本 v0.1.16 &bull; 開源授權 GPL-3.0</div>
               <div class="about-desc" id="about-app-desc">
                 新世代跨平台 BBS 終端連線客戶端 (macOS / Windows / Linux / Chromebook)
                 <br>
@@ -1283,6 +1293,9 @@
     <div class="context-menu-item" id="ctx-blacklist-kw-toggle">🔤 加入關鍵字黑名單</div>
     <div class="context-menu-item" id="ctx-quick-push">💬 快速開啟長推文小幫手 (Alt+X)</div>
     <div class="context-menu-item" id="ctx-picket-report">🚨 產生看板檢舉格式 (Cmd+Shift+R)</div>
+    <div class="context-menu-separator hidden" id="ctx-article-sep"></div>
+    <div class="context-menu-item hidden" id="ctx-save-article">📥 一鍵收藏此文章</div>
+    <div class="context-menu-item hidden" id="ctx-ai-summary">✨ 開啟好讀版並產生 AI 懶人包</div>
   </div>
 
   <!-- Dedicated Floating IME Composition Tooltip (懸浮組字預覽視窗) -->
@@ -1387,7 +1400,7 @@
         <div class="update-version-card">
           <div>
             <div class="update-ver-label">目前版本</div>
-            <div id="update-modal-current-ver" class="update-ver-tag current">v0.1.15</div>
+            <div id="update-modal-current-ver" class="update-ver-tag current">v0.1.16</div>
           </div>
           <div class="update-ver-arrow">➔</div>
           <div>
@@ -1452,6 +1465,35 @@
       <button id="paste-recovery-close" type="button" class="btn-primary" autofocus>關閉（不重送）</button>
     </div>
   </dialog>
+  <!-- Saved Articles Modal (文章收藏夾與本機離線快照) -->
+  <div id="saved-articles-modal" class="modal-backdrop saved-articles-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="saved-articles-title">
+    <div class="modal-dialog saved-articles-dialog">
+      <div class="modal-header">
+        <h2 id="saved-articles-title" class="saved-articles-title">
+          🔖 文章收藏夾 <span id="saved-articles-count" class="saved-count-badge">0</span>
+        </h2>
+        <button type="button" id="saved-articles-close-btn" class="close-btn" title="關閉 (ESC)" aria-label="關閉">&times;</button>
+      </div>
+      <div class="modal-body saved-articles-body">
+        <div class="saved-toolbar">
+          <div class="saved-toolbar-filters">
+            <select id="saved-articles-board-filter" class="saved-board-select" aria-label="篩選看板">
+              <option value="">全部看板</option>
+            </select>
+            <input type="text" id="saved-articles-search" class="saved-search-input" placeholder="🔍 搜尋標題、作者、看板、AID 或備註..." autocomplete="off" />
+          </div>
+          <div class="saved-toolbar-actions">
+            <button type="button" id="saved-articles-save-current-btn" class="saved-btn-sm saved-btn-primary" title="收藏目前終端畫面上的文章">➕ 收藏目前文章</button>
+            <button type="button" id="saved-articles-export-btn" class="saved-btn-sm" title="匯出收藏 JSON 備份">匯出</button>
+            <button type="button" id="saved-articles-import-btn" class="saved-btn-sm" title="匯入收藏 JSON 備份">匯入</button>
+            <input type="file" id="saved-articles-import-file" class="hidden" accept=".json,application/json" />
+          </div>
+        </div>
+        <div id="saved-articles-list" class="saved-articles-list"></div>
+      </div>
+    </div>
+  </div>
+
   <script type="module" src="/src/main.js"></script>
 </body>
 </html>

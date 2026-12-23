@@ -629,6 +629,9 @@ export class ConnectionController {
     }
     this.sendQueue.push({ tabId, data: cleanData, sourceKey, isRepeat, sensitive, signal, expectedAttempt });
     this.processSendQueue();
+    if (!sensitive) {
+      this.onUserTerminalInput?.(tabId, cleanData, { sourceKey, isRepeat });
+    }
   }
 
   cancelQueuedRepeatedNavigation(sourceKey) {

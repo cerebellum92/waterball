@@ -1,10 +1,11 @@
 import { imagePreview, isImageUrl, normalizeImageUrl, getProxiedImageUrl } from './image_preview.js';
 import { blacklistManager } from './blacklist.js';
-import { writeClipboardText } from './platform.js';
+import { writeClipboardText, openExternalUrl } from './platform.js';
 import { userTagsManager, TAG_COLORS } from './user_tags.js';
 import { repairBrokenUrl, bbsColumns } from './url_repair.js';
 import { extractAidsFromLine, boardFromHeaderLine, filenameToAid, validBoard } from './aid_helper.js';
 import { fetchArticleSummary } from './ai_summary_client.js';
+import { downloadGalleryItems } from './gallery_downloader.js';
 
 export class ArticleParser {
   static parseNewCommentMeta(metaStr) {
@@ -425,6 +426,18 @@ export class ArticleReaderModal {
     this.currentHoverPushImg = null;
     this.onEditUserTag = null;
     this.onShowToast = null;
+    this.onToggleBookmark = null;
+    this.onJumpToAid = null;
+    this.isArticleSaved = null;
+    this.isSnapshotMode = false;
+    this.snapshotMeta = null;
+    this.selectedGalleryUrls?.clear?.();
+    this.galleryItems = [];
+    this.selectedGalleryUrls = new Set();
+    this.isDownloadingGallery = false;
+    this.galleryDownloader = downloadGalleryItems;
+    this.lightboxIndex = -1;
+    this.lightboxZoomed = false;
     this.currentFilter = 'all';
     this.pushSearchQuery = '';
     this.highlightedUser = null;
@@ -473,6 +486,8 @@ export class ArticleReaderModal {
             <span id="reader-font-val">${this.fontSize}px</span>
             <button id="reader-font-inc" title="放大字體">A+</button>
           </div>
+          <button type="button" id="reader-gallery-btn" class="btn-reader-action btn-reader-gallery hidden" title="開啟本篇與推文圖片相簿">🖼️ 相簿 <span id="reader-gallery-count">0</span></button>
+          <button type="button" id="reader-bookmark-btn" class="btn-reader-action btn-reader-bookmark" title="收藏此文章並儲存本機離線快照">🔖 收藏</button>
           <button id="reader-live-chat-btn" class="btn-reader-action btn-reader-live-chat" title="切換為實況推文聊天室模式 (即時推文串流)">📺 實況聊天</button>
           <button id="reader-summary-btn" class="btn-reader-action btn-reader-summary" title="使用 AI 生成文章重點與推文懶人包">✨ AI 懶人包</button>
           <button id="reader-jump-push-btn" class="btn-reader-action" title="快速捲動至推文區">💬 跳至留言</button>
@@ -487,6 +502,13 @@ export class ArticleReaderModal {
               <div class="meta-item"><span class="meta-label">作者</span> <span id="reader-author" class="meta-val"></span></div>
               <div class="meta-item"><span class="meta-label">時間</span> <span id="reader-time" class="meta-val"></span></div>
             </div>
+          </div>
+          <div id="reader-snapshot-banner" class="reader-snapshot-banner hidden">
+            <div class="reader-snapshot-info">
+              <span id="reader-snapshot-text">📦 本機離線快照</span>
+              <span id="reader-snapshot-note" class="reader-snapshot-note hidden"></span>
+            </div>
+            <button type="button" id="reader-snapshot-jump-btn" class="btn-reader-snapshot-jump hidden" title="透過文章代碼跳回 PTT 原文">🎯 跳回 PTT 原文</button>
           </div>
           <div id="reader-ai-summary-card" class="reader-ai-summary-card hidden">
             <div class="summary-card-header">
@@ -534,16 +556,38 @@ export class ArticleReaderModal {
     document.body.appendChild(modal);
     this.modalEl = modal;
 
-    // 2. Lightbox Modal for zooming in on images
+    // 2. Lightbox Gallery Modal for zooming & browsing article/push images
     const lightbox = document.createElement('div');
     lightbox.id = 'reader-lightbox';
     lightbox.className = 'reader-lightbox hidden';
     lightbox.innerHTML = `
       <div class="lightbox-backdrop"></div>
       <div class="lightbox-content">
-        <img id="lightbox-img" src="" alt="Zoomed image" referrerpolicy="no-referrer" />
-        <button class="lightbox-close">&times;</button>
+        <div class="lightbox-topbar">
+          <div class="lightbox-meta">
+            <span id="lightbox-counter" class="lightbox-counter">1 / 1</span>
+            <span id="lightbox-source" class="lightbox-source hidden"></span>
+          </div>
+          <div class="lightbox-actions">
+            <button type="button" id="lightbox-select-btn" class="lightbox-tool-btn" title="勾選此圖片以便批次存檔">☐ 勾選</button>
+            <button type="button" id="lightbox-select-all-btn" class="lightbox-tool-btn hidden" title="全選或取消全選相簿圖片">全選</button>
+            <button type="button" id="lightbox-save-one-btn" class="lightbox-tool-btn" title="下載目前顯示的原圖">💾 存這張</button>
+            <button type="button" id="lightbox-save-selected-btn" class="lightbox-tool-btn lightbox-tool-btn-primary hidden" title="下載已勾選的圖片">📦 下載已選 (0)</button>
+            <button type="button" id="lightbox-save-all-btn" class="lightbox-tool-btn hidden" title="將相簿所有可見圖片打包為 ZIP 下載">📦 全部存檔</button>
+            <button type="button" id="lightbox-zoom-btn" class="lightbox-tool-btn" title="切換放大檢視">🔍 放大</button>
+            <button type="button" id="lightbox-open-btn" class="lightbox-tool-btn" title="在瀏覽器開啟原圖">↗ 原圖</button>
+            <button type="button" class="lightbox-close" title="關閉 (ESC)" aria-label="關閉">&times;</button>
+          </div>
+        </div>
+        <div class="lightbox-stage">
+          <button type="button" id="lightbox-prev-btn" class="lightbox-nav-btn lightbox-prev hidden" title="上一張 (←)" aria-label="上一張">‹</button>
+          <div id="lightbox-img-wrap" class="lightbox-img-wrap">
+            <img id="lightbox-img" src="" alt="Zoomed image" referrerpolicy="no-referrer" />
+          </div>
+          <button type="button" id="lightbox-next-btn" class="lightbox-nav-btn lightbox-next hidden" title="下一張 (→)" aria-label="下一張">›</button>
+        </div>
         <div id="lightbox-caption" class="lightbox-caption"></div>
+        <div id="lightbox-thumbs" class="lightbox-thumbs hidden" aria-label="相簿縮圖列"></div>
       </div>
     `;
     const lightboxImg = lightbox.querySelector('#lightbox-img');
@@ -554,6 +598,10 @@ export class ArticleReaderModal {
           lightboxImg.src = getProxiedImageUrl(lightboxImg.dataset.originalSrc);
         }
       };
+      lightboxImg.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.toggleLightboxZoom();
+      });
     }
     document.body.appendChild(lightbox);
     this.lightboxEl = lightbox;
@@ -563,6 +611,20 @@ export class ArticleReaderModal {
     document.getElementById('reader-font-dec')?.addEventListener('click', () => this.adjustFontSize(-2));
     document.getElementById('reader-font-inc')?.addEventListener('click', () => this.adjustFontSize(2));
     document.getElementById('reader-copy-btn')?.addEventListener('click', () => this.copyArticle());
+    document.getElementById('reader-gallery-btn')?.addEventListener('click', () => this.openGallery(0));
+    document.getElementById('reader-bookmark-btn')?.addEventListener('click', () => {
+      if (this.currentArticle && this.onToggleBookmark) {
+        this.onToggleBookmark(this.currentArticle);
+        this.updateBookmarkButton();
+      }
+    });
+    document.getElementById('reader-snapshot-jump-btn')?.addEventListener('click', () => {
+      const meta = this.snapshotMeta || this.currentArticle;
+      if (meta?.aid && meta?.board) {
+        this.close();
+        this.onJumpToAid?.(`${meta.aid} (${meta.board})`);
+      }
+    });
     document.getElementById('reader-live-chat-btn')?.addEventListener('click', () => {
       this.onOpenLiveChat?.(this.currentArticle);
     });
@@ -632,14 +694,68 @@ export class ArticleReaderModal {
       }
     });
 
-    // Close on ESC
+    lightbox.querySelector('#lightbox-prev-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.navigateLightbox(-1);
+    });
+    lightbox.querySelector('#lightbox-next-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.navigateLightbox(1);
+    });
+    lightbox.querySelector('#lightbox-select-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.toggleGallerySelection();
+    });
+    lightbox.querySelector('#lightbox-select-all-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.toggleSelectAllGallery();
+    });
+    lightbox.querySelector('#lightbox-save-one-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void this.downloadGallerySelection('current');
+    });
+    lightbox.querySelector('#lightbox-save-selected-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void this.downloadGallerySelection('selected');
+    });
+    lightbox.querySelector('#lightbox-save-all-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void this.downloadGallerySelection('all');
+    });
+    lightbox.querySelector('#lightbox-zoom-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.toggleLightboxZoom();
+    });
+    lightbox.querySelector('#lightbox-open-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const current = this.galleryItems?.[this.lightboxIndex];
+      if (current?.url) {
+        openExternalUrl(current.url).catch(console.error);
+      }
+    });
+
+    // Keyboard navigation for lightbox gallery & closing reader
     window.addEventListener('keydown', (e) => {
-      if (this.isOpen && e.key === 'Escape') {
-        if (!this.lightboxEl.classList.contains('hidden')) {
+      if (!this.isOpen) return;
+      const lightboxOpen = Boolean(this.lightboxEl && !this.lightboxEl.classList.contains('hidden'));
+      if (lightboxOpen) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
           this.closeLightbox();
-        } else {
-          this.close();
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.navigateLightbox(-1);
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.navigateLightbox(1);
         }
+        return;
+      }
+      if (e.key === 'Escape') {
+        this.close();
       }
     });
 
@@ -746,24 +862,448 @@ export class ArticleReaderModal {
     });
   }
 
+  collectVisibleGalleryImages() {
+    const article = this.currentArticle;
+    if (!article) return [];
+
+    const items = [];
+    const seen = new Set();
+    const addUrl = (imgObj, meta) => {
+      if (!imgObj?.url) return;
+      let validUrl;
+      try {
+        const parsed = new URL(imgObj.url);
+        if (!['http:', 'https:'].includes(parsed.protocol)) return;
+        validUrl = parsed.href;
+      } catch { return; }
+      if (seen.has(validUrl)) return;
+      seen.add(validUrl);
+      items.push({
+        url: validUrl,
+        raw: imgObj.raw || validUrl,
+        ...meta,
+      });
+    };
+
+    const mode = blacklistManager.getMode();
+    const authorUser = article.author ? article.author.split('(')[0].trim() : '';
+    const isAuthorBlacklisted = authorUser ? blacklistManager.isBlacklisted(authorUser) : false;
+    const matchedTitleKw = blacklistManager.isKeywordBlacklisted(article.title);
+    const isArticleBlacklisted = isAuthorBlacklisted || Boolean(matchedTitleKw);
+
+    // Body images are excluded when article body is masked/hidden and not yet revealed.
+    const bodyVisible = !isArticleBlacklisted || mode === 'dim' || Boolean(this.articleBodyRevealed);
+    if (bodyVisible) {
+      for (const block of article.bodyBlocks || []) {
+        for (const imgObj of block.images || []) {
+          addUrl(imgObj, { section: 'body', sourceLabel: '本文圖片', floor: null, user: authorUser });
+        }
+      }
+    }
+
+    // Push images follow current push filters and strict blacklist visibility rules.
+    const list = this.getFilteredPushGroups(article);
+    const blacklistByGroup = new Map(list.map((group) => [group, this.getPushGroupBlacklist(group)]));
+    const visibleBySourceLine = new Map();
+    for (const p of list) {
+      for (const sub of (p.pushes || [p])) {
+        visibleBySourceLine.set(sub.sourceLine, p);
+      }
+    }
+    const repairVisible = (partnerLine) => {
+      const partner = visibleBySourceLine.get(partnerLine);
+      if (!partner) return false;
+      const blocked = blacklistByGroup.get(partner)?.isPushBlacklisted;
+      return !blocked || mode === 'dim' || (mode === 'mask' && this.isPushGroupRevealed(partner));
+    };
+
+    for (const group of list) {
+      const bl = blacklistByGroup.get(group);
+      const revealed = bl.isPushBlacklisted && mode === 'mask' ? this.isPushGroupRevealed(group) : false;
+      if (bl.isPushBlacklisted && mode === 'hide') continue;
+      if (bl.isPushBlacklisted && mode === 'mask' && !revealed) continue;
+
+      const pushes = group.pushes || [group];
+      for (const sub of pushes) {
+        const forwardRepair = sub.repairedCont && repairVisible(sub.repairNextLine) ? sub.repairedCont : null;
+        if (sub.repairedCont && !forwardRepair) continue;
+        const floorText = sub.floor != null ? `第 ${sub.floor} 樓 · ` : '';
+        const sourceLabel = `${floorText}${sub.user || group.user || ''}`.trim() || '推文圖片';
+        for (const imgObj of sub.images || []) {
+          addUrl(imgObj, { section: 'push', sourceLabel, floor: sub.floor ?? null, user: sub.user || group.user || '' });
+        }
+      }
+    }
+
+    return items;
+  }
+
+  getFilteredPushGroups(article = this.currentArticle) {
+    if (!article) return [];
+    const authorUser = article.author ? article.author.split('(')[0].trim().toLowerCase() : '';
+    let rawList = article.pushList || [];
+    if (this.currentFilter === 'push') rawList = rawList.filter((p) => p.tag === '推');
+    else if (this.currentFilter === 'boo') rawList = rawList.filter((p) => p.tag === '噓');
+    else if (this.currentFilter === 'arrow') rawList = rawList.filter((p) => p.tag === '→' || p.tag === '留言');
+    else if (this.currentFilter === 'author') rawList = rawList.filter((p) => p.user.trim().toLowerCase() === authorUser);
+    let list = this.mergeConsecutive
+      ? this.groupConsecutivePushes(rawList)
+      : rawList;
+    if (this.pushSearchQuery) {
+      const q = this.pushSearchQuery.toLowerCase();
+      list = list.filter((p) =>
+        p.user.toLowerCase().includes(q) ||
+        p.content.toLowerCase().includes(q)
+      );
+    }
+    return list;
+  }
+
+  updateGalleryButton() {
+    const btn = document.getElementById('reader-gallery-btn');
+    const countEl = document.getElementById('reader-gallery-count');
+    if (!btn) return;
+    const count = this.collectVisibleGalleryImages().length;
+    if (countEl) countEl.textContent = String(count);
+    btn.classList.toggle('hidden', count === 0);
+  }
+
+  updateBookmarkButton() {
+    const btn = document.getElementById('reader-bookmark-btn');
+    if (!btn) return;
+    const saved = Boolean(this.currentArticle && this.isArticleSaved?.(this.currentArticle));
+    btn.classList.toggle('active', saved);
+    btn.textContent = saved ? '🔖 已收藏' : '🔖 收藏';
+    btn.title = saved ? '點擊管理或移除收藏' : '收藏此文章並儲存本機離線快照';
+  }
+
+  openGallery(startIndex = 0) {
+    const items = this.collectVisibleGalleryImages();
+    if (items.length === 0) {
+      this.onShowToast?.('目前沒有可顯示的圖片');
+      return;
+    }
+    this.galleryItems = items;
+    this.setLightboxIndex(startIndex);
+    this.lightboxEl?.classList.remove('hidden');
+  }
+
   openLightbox(url) {
     this.hidePushHoverPreviewImmediate();
+    const items = this.collectVisibleGalleryImages();
+    let idx = items.findIndex((item) => item.url === url);
+    if (idx < 0 && url) {
+      try {
+        const norm = new URL(url).href;
+        idx = items.findIndex((item) => item.url === norm);
+      } catch {}
+    }
+    if (idx >= 0) {
+      this.galleryItems = items;
+      this.setLightboxIndex(idx);
+    } else {
+      this.galleryItems = [{ url, raw: url, sourceLabel: '', section: 'single' }];
+      this.setLightboxIndex(0);
+    }
+    this.lightboxEl?.classList.remove('hidden');
+  }
+
+  navigateLightbox(delta) {
+    const total = this.galleryItems?.length || 0;
+    if (total <= 1) return;
+    const next = (this.lightboxIndex + delta + total) % total;
+    this.setLightboxIndex(next);
+  }
+
+  setLightboxIndex(index) {
+    const items = this.galleryItems || [];
+    if (items.length === 0) return;
+    const clamped = Math.max(0, Math.min(items.length - 1, index));
+    this.lightboxIndex = clamped;
+    const item = items[clamped];
+
+    this.lightboxZoomed = false;
+    const wrap = document.getElementById('lightbox-img-wrap');
+    wrap?.classList.remove('is-zoomed');
+    const zoomBtn = document.getElementById('lightbox-zoom-btn');
+    if (zoomBtn) zoomBtn.textContent = '🔍 放大';
+
     const img = document.getElementById('lightbox-img');
-    const caption = document.getElementById('lightbox-caption');
     if (img) {
-      img.dataset.originalSrc = url;
+      img.classList.remove('is-zoomed');
+      img.dataset.originalSrc = item.url;
       img.dataset.proxyTried = '';
       img.referrerPolicy = 'no-referrer';
-      img.src = url;
+      img.src = item.url;
     }
-    if (caption) caption.textContent = url;
-    this.lightboxEl.classList.remove('hidden');
+
+    const caption = document.getElementById('lightbox-caption');
+    if (caption) caption.textContent = item.raw || item.url;
+
+    const counter = document.getElementById('lightbox-counter');
+    if (counter) counter.textContent = `${clamped + 1} / ${items.length}`;
+
+    const source = document.getElementById('lightbox-source');
+    if (source) {
+      if (item.sourceLabel) {
+        source.textContent = item.sourceLabel;
+        source.classList.remove('hidden');
+      } else {
+        source.textContent = '';
+        source.classList.add('hidden');
+      }
+    }
+
+    const prevBtn = document.getElementById('lightbox-prev-btn');
+    const nextBtn = document.getElementById('lightbox-next-btn');
+    const hasMany = items.length > 1;
+    prevBtn?.classList.toggle('hidden', !hasMany);
+    nextBtn?.classList.toggle('hidden', !hasMany);
+
+    this.renderLightboxThumbs();
+    this.updateGallerySelectionUi();
+  }
+
+  toggleGallerySelection(url = null) {
+    this.selectedGalleryUrls ||= new Set();
+    const targetUrl = url || this.galleryItems?.[this.lightboxIndex]?.url;
+    if (!targetUrl) return false;
+    let selected;
+    if (this.selectedGalleryUrls.has(targetUrl)) {
+      this.selectedGalleryUrls.delete(targetUrl);
+      selected = false;
+    } else {
+      this.selectedGalleryUrls.add(targetUrl);
+      selected = true;
+    }
+    this.updateGallerySelectionUi();
+    return selected;
+  }
+
+  toggleSelectAllGallery() {
+    this.selectedGalleryUrls ||= new Set();
+    const items = this.galleryItems || [];
+    if (items.length === 0) return false;
+    const allSelected = items.every((item) => this.selectedGalleryUrls.has(item.url));
+    if (allSelected) {
+      this.selectedGalleryUrls.clear();
+    } else {
+      for (const item of items) this.selectedGalleryUrls.add(item.url);
+    }
+    this.updateGallerySelectionUi();
+    return !allSelected;
+  }
+
+  updateGallerySelectionUi() {
+    const selected = this.selectedGalleryUrls || new Set();
+    const items = this.galleryItems || [];
+    const currentUrl = items[this.lightboxIndex]?.url || '';
+    const hasMany = items.length > 1;
+
+    // Only count selections that still exist in the current visible gallery
+    const visibleUrls = new Set(items.map((item) => item.url));
+    let selectedCount = 0;
+    for (const u of selected) {
+      if (visibleUrls.has(u)) selectedCount++;
+    }
+    const allSelected = hasMany && selectedCount === items.length;
+
+    const selectBtn = document.getElementById('lightbox-select-btn');
+    if (selectBtn) {
+      const isCurSelected = Boolean(currentUrl && selected.has(currentUrl));
+      selectBtn.textContent = isCurSelected ? '☑ 已勾選' : '☐ 勾選';
+      selectBtn.classList.toggle('is-active', isCurSelected);
+      selectBtn.disabled = Boolean(this.isDownloadingGallery);
+    }
+
+    const selectAllBtn = document.getElementById('lightbox-select-all-btn');
+    if (selectAllBtn) {
+      selectAllBtn.classList.toggle('hidden', !hasMany);
+      selectAllBtn.textContent = allSelected ? '取消全選' : '全選';
+      selectAllBtn.disabled = Boolean(this.isDownloadingGallery);
+    }
+
+    const saveOneBtn = document.getElementById('lightbox-save-one-btn');
+    if (saveOneBtn && !this.isDownloadingGallery) {
+      saveOneBtn.textContent = '💾 存這張';
+      saveOneBtn.disabled = !currentUrl;
+    } else if (saveOneBtn) {
+      saveOneBtn.disabled = true;
+    }
+
+    const saveSelectedBtn = document.getElementById('lightbox-save-selected-btn');
+    if (saveSelectedBtn) {
+      saveSelectedBtn.classList.toggle('hidden', selectedCount === 0);
+      if (!this.isDownloadingGallery) {
+        saveSelectedBtn.textContent = selectedCount === 1
+          ? '💾 下載已選 (1)'
+          : `📦 下載已選 (${selectedCount})`;
+      }
+      saveSelectedBtn.disabled = Boolean(this.isDownloadingGallery) || selectedCount === 0;
+    }
+
+    const saveAllBtn = document.getElementById('lightbox-save-all-btn');
+    if (saveAllBtn) {
+      saveAllBtn.classList.toggle('hidden', !hasMany);
+      if (!this.isDownloadingGallery) {
+        saveAllBtn.textContent = `📦 全部存檔 (${items.length})`;
+      }
+      saveAllBtn.disabled = Boolean(this.isDownloadingGallery);
+    }
+
+    const thumbsEl = document.getElementById('lightbox-thumbs');
+    if (thumbsEl && Array.isArray(thumbsEl.children)) {
+      thumbsEl.children.forEach((btn, idx) => {
+        const item = items[idx];
+        const isSel = Boolean(item && selected.has(item.url));
+        btn.classList?.toggle?.('is-selected', isSel);
+        const check = btn.querySelector?.('.lightbox-thumb-check');
+        if (check?.setAttribute) check.setAttribute('aria-checked', isSel ? 'true' : 'false');
+      });
+    }
+  }
+
+  async downloadGallerySelection(scope = 'current') {
+    if (this.isDownloadingGallery) return null;
+
+    // Re-filter against currently visible (non-masked / non-hidden) images so
+    // blacklisted images can never be downloaded even if previously selected.
+    const visible = this.collectVisibleGalleryImages();
+    const visibleUrlSet = new Set(visible.map((item) => item.url));
+    let targets = [];
+    if (scope === 'current') {
+      const current = this.galleryItems?.[this.lightboxIndex];
+      if (current && (visibleUrlSet.has(current.url) || current.section === 'single')) {
+        targets = [current];
+      }
+    } else if (scope === 'selected') {
+      const selected = this.selectedGalleryUrls || new Set();
+      targets = visible.filter((item) => selected.has(item.url));
+    } else if (scope === 'all') {
+      targets = visible;
+    }
+
+    if (targets.length === 0) {
+      this.onShowToast?.(scope === 'selected' ? '請先勾選要下載的圖片' : '目前沒有可下載的圖片');
+      return null;
+    }
+
+    const activeBtnId = scope === 'selected'
+      ? 'lightbox-save-selected-btn'
+      : scope === 'all'
+        ? 'lightbox-save-all-btn'
+        : 'lightbox-save-one-btn';
+    const activeBtn = document.getElementById(activeBtnId);
+
+    this.isDownloadingGallery = true;
+    this.updateGallerySelectionUi();
+    if (activeBtn) {
+      activeBtn.textContent = targets.length > 1 ? `下載中 0 / ${targets.length}...` : '下載中...';
+    }
+
+    try {
+      const downloader = this.galleryDownloader || downloadGalleryItems;
+      const result = await downloader(targets, {
+        article: this.currentArticle,
+        onProgress: ({ done, total }) => {
+          if (activeBtn && total > 1) {
+            activeBtn.textContent = `下載中 ${done} / ${total}...`;
+          }
+        },
+      });
+      const skipNote = result.failed > 0 ? `（略過 ${result.failed} 張失效圖片）` : '';
+      if (result.mode === 'zip') {
+        this.onShowToast?.(`✅ 已打包下載 ${result.saved} 張圖片：${result.filename}${skipNote}`);
+      } else {
+        this.onShowToast?.(`✅ 已下載圖片：${result.filename}${skipNote}`);
+      }
+      return result;
+    } catch (err) {
+      this.onShowToast?.(`⚠️ 下載失敗：${err?.message || err}`);
+      return null;
+    } finally {
+      this.isDownloadingGallery = false;
+      this.updateGallerySelectionUi();
+    }
+  }
+
+  renderLightboxThumbs() {
+    const thumbsEl = document.getElementById('lightbox-thumbs');
+    if (!thumbsEl) return;
+    const items = this.galleryItems || [];
+    if (items.length <= 1) {
+      thumbsEl.classList.add('hidden');
+      thumbsEl.innerHTML = '';
+      return;
+    }
+    thumbsEl.classList.remove('hidden');
+    if (typeof document.createElement !== 'function') return;
+
+    const selected = this.selectedGalleryUrls || new Set();
+    const nodes = items.map((item, idx) => {
+      const isSelected = selected.has(item.url);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `lightbox-thumb${idx === this.lightboxIndex ? ' active' : ''}${isSelected ? ' is-selected' : ''}`;
+      btn.title = `${idx + 1}. ${item.sourceLabel || item.raw || item.url}`;
+      const thumbImg = document.createElement('img');
+      thumbImg.src = item.url;
+      thumbImg.alt = item.sourceLabel || `圖片 ${idx + 1}`;
+      thumbImg.loading = 'lazy';
+      thumbImg.referrerPolicy = 'no-referrer';
+      thumbImg.onerror = () => {
+        if (!thumbImg.dataset.proxyTried) {
+          thumbImg.dataset.proxyTried = 'true';
+          thumbImg.src = getProxiedImageUrl(item.url);
+        }
+      };
+      const check = document.createElement('span');
+      check.className = 'lightbox-thumb-check';
+      check.textContent = '✓';
+      check.title = '勾選／取消勾選此圖片';
+      check.setAttribute?.('role', 'checkbox');
+      check.setAttribute?.('aria-checked', isSelected ? 'true' : 'false');
+      check.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.toggleGallerySelection(item.url);
+      });
+      btn.appendChild(thumbImg);
+      btn.appendChild(check);
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.setLightboxIndex(idx);
+      });
+      return btn;
+    });
+    if (thumbsEl.replaceChildren) thumbsEl.replaceChildren(...nodes);
+    else {
+      thumbsEl.innerHTML = '';
+      nodes.forEach((n) => thumbsEl.appendChild(n));
+    }
+    const activeThumb = nodes[this.lightboxIndex];
+    activeThumb?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest', inline: 'center' });
+  }
+
+  toggleLightboxZoom() {
+    this.lightboxZoomed = !this.lightboxZoomed;
+    const wrap = document.getElementById('lightbox-img-wrap');
+    const img = document.getElementById('lightbox-img');
+    const zoomBtn = document.getElementById('lightbox-zoom-btn');
+    wrap?.classList.toggle('is-zoomed', this.lightboxZoomed);
+    img?.classList.toggle('is-zoomed', this.lightboxZoomed);
+    if (zoomBtn) zoomBtn.textContent = this.lightboxZoomed ? '🔎 還原' : '🔍 放大';
   }
 
   closeLightbox() {
-    this.lightboxEl.classList.add('hidden');
+    this.lightboxEl?.classList.add('hidden');
+    this.lightboxZoomed = false;
+    this.lightboxIndex = -1;
+    this.galleryItems = [];
+    this.selectedGalleryUrls?.clear?.();
+    document.getElementById('lightbox-img-wrap')?.classList.remove('is-zoomed');
     const img = document.getElementById('lightbox-img');
     if (img) {
+      img.classList.remove('is-zoomed');
       img.src = '';
       img.dataset.originalSrc = '';
       img.dataset.proxyTried = '';
@@ -829,8 +1369,11 @@ export class ArticleReaderModal {
     });
   }
 
-  async crawlFullArticle(tab, onProgress, onPageLines) {
+  async crawlFullArticle(tab, onProgress, onPageLines, options = {}) {
     if (!this.sendToTab || !this.getConnectionSession) throw new Error('文章傳輸介面尚未初始化');
+    const shouldContinue = typeof options?.shouldContinue === 'function'
+      ? options.shouldContinue
+      : () => this.isOpen !== false;
     const session = await this.getConnectionSession(tab.id);
     const send = data => this.sendToTab(tab.id, data, session);
     const allLinesMap = new Map(); // lineIndex -> text
@@ -846,7 +1389,7 @@ export class ArticleReaderModal {
     let lastScreenHash = '';
 
     while (pageCount < 100) {
-      if (this.isOpen === false) break;
+      if (!shouldContinue()) break;
       pageCount++;
       const screen = this.getScreenLines(tab.buf);
       const contentRows = screen.slice(0, 23); // lines 0..22
@@ -939,6 +1482,7 @@ export class ArticleReaderModal {
   }
 
   clearPushSection() {
+    this._pendingAutoSummary = false;
     this.hideSummary();
     this.summaryLoadedFor = null;
     const body = document.getElementById('summary-card-body');
@@ -963,6 +1507,15 @@ export class ArticleReaderModal {
     this._renderedPushListEl = null;
     this._renderedPushEmpty = false;
     this.isCrawling = false;
+    this.isSnapshotMode = false;
+    this.snapshotMeta = null;
+    this.selectedGalleryUrls?.clear?.();
+
+    const snapshotBanner = document.getElementById('reader-snapshot-banner');
+    snapshotBanner?.classList.add('hidden');
+    document.getElementById('reader-live-chat-btn')?.classList.remove('hidden');
+    this.updateGalleryButton();
+    this.updateBookmarkButton();
 
     const searchInput = document.getElementById('push-search-input');
     if (searchInput) searchInput.value = '';
@@ -999,13 +1552,72 @@ export class ArticleReaderModal {
     if (countAuthor) countAuthor.textContent = '0';
   }
 
-  async open(tab) {
+  openSnapshot(savedItem) {
+    if (!savedItem || !Array.isArray(savedItem.snapshotLines) || savedItem.snapshotLines.length === 0) {
+      this.onShowToast?.('此收藏項目沒有本機離線快照');
+      return false;
+    }
+    this.modalEl?.classList.remove('hidden');
+    this.isOpen = true;
+    this.applyFontSize();
+    this.clearPushSection();
+    this.isSnapshotMode = true;
+    this.snapshotMeta = savedItem;
+
+    const scrollContainer = document.getElementById('reader-scroll-container');
+    if (scrollContainer) scrollContainer.scrollTop = 0;
+
+    const parsed = ArticleParser.parseLines(savedItem.snapshotLines);
+    const article = {
+      ...parsed,
+      title: savedItem.title || parsed.title,
+      author: savedItem.author || parsed.author,
+      board: savedItem.board || parsed.board,
+      aidBoard: savedItem.board || parsed.aidBoard,
+      aid: savedItem.aid || parsed.aid,
+      webUrl: savedItem.webUrl || parsed.webUrl,
+    };
+
+    const banner = document.getElementById('reader-snapshot-banner');
+    const bannerText = document.getElementById('reader-snapshot-text');
+    const bannerNote = document.getElementById('reader-snapshot-note');
+    const jumpBtn = document.getElementById('reader-snapshot-jump-btn');
+    if (banner) banner.classList.remove('hidden');
+    if (bannerText) {
+      const savedDate = savedItem.savedAt
+        ? new Date(savedItem.savedAt).toLocaleString('zh-TW', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+        : '';
+      bannerText.textContent = `📦 本機離線快照${savedDate ? `（收藏於 ${savedDate}）` : ''}`;
+    }
+    if (bannerNote) {
+      if (savedItem.note) {
+        bannerNote.textContent = `備註：${savedItem.note}`;
+        bannerNote.classList.remove('hidden');
+      } else {
+        bannerNote.textContent = '';
+        bannerNote.classList.add('hidden');
+      }
+    }
+    jumpBtn?.classList.toggle('hidden', !(savedItem.aid && savedItem.board));
+    document.getElementById('reader-live-chat-btn')?.classList.add('hidden');
+
+    this.renderArticle(article, { isStreaming: false, isLastPage: true });
+    return true;
+  }
+
+  async open(tab, options = {}) {
     if (!tab || !tab.buf) return;
 
+    const autoSummary = Boolean(options && typeof options === 'object' && options.autoSummary === true);
     this.modalEl.classList.remove('hidden');
     this.isOpen = true;
     this.applyFontSize();
     this.clearPushSection();
+
+    if (autoSummary) {
+      this._pendingAutoSummary = true;
+      this.showPendingSummaryLoading();
+    }
 
     const titleEl = document.getElementById('reader-title');
     const contentEl = document.getElementById('reader-article-content');
@@ -1047,6 +1659,8 @@ export class ArticleReaderModal {
         });
       } catch (error) {
         this.isCrawling = false;
+        this._pendingAutoSummary = false;
+        if (autoSummary) this.hideSummary();
         this.onShowToast?.(`文章讀取已停止：${error.message || error}`);
         this.renderArticle(ArticleParser.parseLines(this.getScreenLines(tab.buf)));
         return;
@@ -1057,9 +1671,17 @@ export class ArticleReaderModal {
       if (this.isOpen === false) return;
       const article = ArticleParser.parseLines(fullLines);
       this.renderArticle(article, { isStreaming: false, isLastPage: true });
+      if (this._pendingAutoSummary && this.isOpen) {
+        this._pendingAutoSummary = false;
+        void this.loadSummary(false);
+      }
     } else {
       const article = ArticleParser.parseLines(screenLines);
       this.renderArticle(article);
+      if (this._pendingAutoSummary && this.isOpen) {
+        this._pendingAutoSummary = false;
+        void this.loadSummary(false);
+      }
     }
   }
 
@@ -1164,6 +1786,7 @@ export class ArticleReaderModal {
             const isHidden = bodyContainer.classList.toggle('hidden');
             this.articleBodyRevealed = !isHidden;
             e.target.textContent = isHidden ? '點擊顯示內文' : '隱藏內文';
+            this.updateGalleryButton();
           });
 
           const revealButton = maskBanner.querySelector('.btn-reveal-article');
@@ -1181,6 +1804,8 @@ export class ArticleReaderModal {
     }
 
     // Update Push Stats Header
+    this.updateGalleryButton();
+    this.updateBookmarkButton();
     const pushStatsEl = document.getElementById('push-stats');
     if (pushStatsEl) {
       const { push, boo, arrow } = article.pushStats;
@@ -1644,6 +2269,7 @@ export class ArticleReaderModal {
       row.querySelector('.push-mask-reveal-btn')?.addEventListener('click', () => {
         if (pushes.some(s => s.repairedCont || s.previousRepair)) { this.renderPushList(); return; }
         if (!mediaTarget?.classList.contains('hidden')) renderMedia();
+        this.updateGalleryButton();
       });
     } else renderMedia();
 
@@ -1677,6 +2303,7 @@ export class ArticleReaderModal {
     const mode = blacklistManager.getMode();
     const blacklistByGroup = new Map(list.map(group => [group, this.getPushGroupBlacklist(group)]));
     if (mode === 'hide') list = list.filter(group => !blacklistByGroup.get(group).isPushBlacklisted);
+    this.updateGalleryButton();
 
     // 3. User Tracking Bar
     const trackingBar = document.getElementById('push-tracking-bar');
@@ -1878,8 +2505,34 @@ export class ArticleReaderModal {
   }
 
   hideSummary() {
+    this._pendingAutoSummary = false;
     const card = document.getElementById('reader-ai-summary-card');
     if (card) card.classList.add('hidden');
+    const summaryBtn = document.getElementById('reader-summary-btn');
+    if (summaryBtn) summaryBtn.classList.remove('loading');
+    const refreshBtn = document.getElementById('summary-refresh-btn');
+    if (refreshBtn) refreshBtn.disabled = false;
+  }
+
+  showPendingSummaryLoading(message = '正在讀取完整文章，完成後將自動生成 AI 懶人包...') {
+    const card = document.getElementById('reader-ai-summary-card');
+    const body = document.getElementById('summary-card-body');
+    const badge = document.getElementById('summary-badge');
+    const summaryBtn = document.getElementById('reader-summary-btn');
+    const refreshBtn = document.getElementById('summary-refresh-btn');
+
+    if (card) card.classList.remove('hidden');
+    if (badge) badge.classList.add('hidden');
+    if (summaryBtn) summaryBtn.classList.add('loading');
+    if (refreshBtn) refreshBtn.disabled = true;
+    if (body) {
+      body.innerHTML = `
+        <div class="summary-loading">
+          <div class="reader-spinner"></div>
+          <div class="summary-loading-text">${this.escapeHtml(message)}</div>
+        </div>
+      `;
+    }
   }
 
   async loadSummary(forceRefresh = false) {

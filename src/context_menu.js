@@ -14,6 +14,9 @@ export class ContextMenuController {
     onEditTag,
     onSendWaterball,
     onShowToast,
+    isArticleScreen,
+    onSaveArticle,
+    onAiSummary,
   }) {
     this.contextMenuEl = contextMenuEl;
     this.blacklistManager = blacklistManager;
@@ -24,6 +27,9 @@ export class ContextMenuController {
     this.onSendWaterball = onSendWaterball || (() => {});
     this.onPicketReport = onPicketReport || (() => {});
     this.onShowToast = onShowToast || (() => {});
+    this.isArticleScreen = isArticleScreen || (() => false);
+    this.onSaveArticle = onSaveArticle || (() => {});
+    this.onAiSummary = onAiSummary || (() => {});
 
     this.activeTarget = '';
     this.activeTab = null;
@@ -43,6 +49,8 @@ export class ContextMenuController {
     const ctxBlacklistKwToggle = document.getElementById('ctx-blacklist-kw-toggle');
     const ctxQuickPush = document.getElementById('ctx-quick-push');
     const ctxPicketReport = document.getElementById('ctx-picket-report');
+    const ctxSaveArticle = document.getElementById('ctx-save-article');
+    const ctxAiSummary = document.getElementById('ctx-ai-summary');
 
     ctxCopy?.addEventListener('click', () => {
       if (this.activeTarget) {
@@ -125,6 +133,18 @@ export class ContextMenuController {
       this.onPicketReport({ tab, info });
     });
 
+    ctxSaveArticle?.addEventListener('click', () => {
+      const tab = this.activeTab;
+      this.hide();
+      this.onSaveArticle(tab);
+    });
+
+    ctxAiSummary?.addEventListener('click', () => {
+      const tab = this.activeTab;
+      this.hide();
+      this.onAiSummary(tab);
+    });
+
     // Dismiss context menu on click outside, resize, or blur
     window.addEventListener('click', (e) => {
       if (this.contextMenuEl && !this.contextMenuEl.contains(e.target)) {
@@ -195,6 +215,11 @@ export class ContextMenuController {
         ctxBlacklistKwToggle.style.display = 'none';
       }
     }
+
+    const inArticle = Boolean(tab?.buf && this.isArticleScreen?.(tab));
+    document.getElementById('ctx-article-sep')?.classList.toggle('hidden', !inArticle);
+    document.getElementById('ctx-save-article')?.classList.toggle('hidden', !inArticle);
+    document.getElementById('ctx-ai-summary')?.classList.toggle('hidden', !inArticle);
 
     // Positioning with edge collision prevention
     this.contextMenuEl.classList.remove('hidden');

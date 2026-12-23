@@ -575,15 +575,19 @@ export class TermView {
       return 'waiting-enter';
     }
     const isDigestList = /^\s*(?:【功能鍵】|【板\s*主】|精華列表|精華管理|標記項目)(?:\s|$)/.test(lastRow);
-    const hasArticleListCaption = /文章選讀|文章列表|系列文章|文摘列表/.test(lastRow) || /文章選讀|文章列表|系列文章|文摘列表/.test(bottom);
+    const hasArticleListCaption = /文章選讀|文章列表|系列文章|文摘列表|相關文章|搜尋系列|同作者|標題搜尋|推文搜尋|搜尋結果/.test(lastRow)
+      || /文章選讀|文章列表|系列文章|文摘列表|相關文章|搜尋系列|同作者|標題搜尋|推文搜尋|搜尋結果/.test(bottom);
+    const hasArticleColHeader = /編號\s+(?:[^\n]{0,12})?(?:日\s*期|價\s*格)\s+作\s*者/.test(top);
+    const hasBoardListHeader = /看板《|【(?:板|版)主|板主\s*[:：]|版主\s*[:：]/.test(top);
     if (
       !isDigestList && (
         (
           articleRows >= 2 &&
-          (/目前顯示\s*[:：]|【看板列表】|文章選讀|文章列表|系列文章|文摘列表|版主|板主|看板/.test(top + bottom) ||
-            /目前顯示\s*[:：]|【看板列表】|文章選讀|文章列表|系列文章|文摘列表/.test(whole))
+          (/目前顯示\s*[:：]|【看板列表】|文章選讀|文章列表|系列文章|文摘列表|相關文章|搜尋系列|同作者|版主|板主|看板/.test(top + bottom) ||
+            /目前顯示\s*[:：]|【看板列表】|文章選讀|文章列表|系列文章|文摘列表|相關文章|搜尋系列|同作者/.test(whole))
         ) ||
-        (hasArticleListCaption && (/沒有文章/.test(whole) || /編號\s+日\s*期\s+作\s*者/.test(whole)))
+        (hasArticleListCaption && (/沒有文章/.test(whole) || hasArticleColHeader || articleRows >= 1)) ||
+        (hasBoardListHeader && hasArticleColHeader && (articleRows >= 1 || /沒有文章/.test(whole)))
       )
     ) {
       return 'article-list';
