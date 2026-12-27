@@ -7,6 +7,310 @@ import { extractAidsFromLine, boardFromHeaderLine, filenameToAid, validBoard } f
 import { fetchArticleSummary } from './ai_summary_client.js';
 import { downloadGalleryItems } from './gallery_downloader.js';
 
+const LITERAL_ANSI_RE = /(?:\x1b|\*|\^\[)\[([0-9;]*)m/g;
+
+/**
+ * Parses literal ANSI / PTT SGR color sequences (ESC `[...m`, `*[...m`, `^[[...m`)
+ * into stripped plain text and contiguous `{ start, end, fg, bg }` spans.
+ */
+export function parseLiteralAnsiLine(str) {
+  const input = String(str ?? '');
+  if (!/(?:\x1b|\*|\^\[)\[[0-9;]*m/.test(input)) {
+    return { plainText: input, spans: [] };
+  }
+
+  let fg = 7;
+  let bg = 0;
+  let bright = false;
+  let invert = false;
+
+  const getEff = () => {
+    let effFg = invert ? bg : fg;
+    let effBg = invert ? fg : bg;
+    if (bright && effFg < 8) effFg += 8;
+    return { effFg, effBg };
+  };
+
+  let plainText = '';
+  const spans = [];
+  let activeSpan = null;
+
+  const flushActive = (pos) => {
+    if (activeSpan && pos > activeSpan.start) {
+      activeSpan.end = pos;
+      spans.push(activeSpan);
+    }
+    activeSpan = null;
+  };
+
+  const appendText = (chunk) => {
+    if (!chunk) return;
+    const { effFg, effBg } = getEff();
+    const startPos = plainText.length;
+    plainText += chunk;
+    if (effFg !== 7 || effBg !== 0) {
+      if (activeSpan && activeSpan.fg === effFg && activeSpan.bg === effBg && activeSpan.end === startPos) {
+        activeSpan.end = plainText.length;
+      } else {
+        flushActive(startPos);
+        activeSpan = { start: startPos, end: plainText.length, fg: effFg, bg: effBg };
+      }
+    } else {
+      flushActive(startPos);
+    }
+  };
+
+  let lastIdx = 0;
+  LITERAL_ANSI_RE.lastIndex = 0;
+  let m;
+  while ((m = LITERAL_ANSI_RE.exec(input)) !== null) {
+    appendText(input.slice(lastIdx, m.index));
+    lastIdx = m.index + m[0].length;
+    const rawParams = m[1];
+    const codes = rawParams === '' ? [0] : rawParams.split(';').map((s) => (s === '' ? 0 : Number.parseInt(s, 10)));
+    for (const code of codes) {
+      if (!Number.isFinite(code) || code === 0) {
+        fg = 7; bg = 0; bright = false; invert = false;
+      } else if (code === 1) {
+        bright = true;
+      } else if (code === 22) {
+        bright = false;
+      } else if (code === 7) {
+        invert = true;
+      } else if (code === 27) {
+        invert = false;
+      } else if (code >= 30 && code <= 37) {
+        fg = code - 30;
+      } else if (code === 39) {
+        fg = 7;
+      } else if (code >= 40 && code <= 47) {
+        bg = code - 40;
+      } else if (code === 49) {
+        bg = 0;
+      } else if (code >= 90 && code <= 97) {
+        fg = (code - 90) + 8;
+      } else if (code >= 100 && code <= 107) {
+        bg = code - 100;
+      }
+    }
+  }
+  appendText(input.slice(lastIdx));
+  flushActive(plainText.length);
+
+  return { plainText, spans };
+}
+
+/**
+ * Builds an exact fixed-width cell row (compatible with TermView.renderCellRowsToDataUrl)
+ * from a block's text + ANSI spans when no cloned live TermBuf cellRow is available.
+ */
+export function buildCellRowFromBlock(block, cols = 80) {
+  const safeCols = Math.max(1, Number(cols) || 80);
+  const rawText = String(block?.text ?? '');
+  const parsed = parseLiteralAnsiLine(rawText);
+  const plainText = parsed.plainText;
+  const spans = parsed.spans.length > 0
+    ? parsed.spans
+    : (Array.isArray(block?.ansiSpans) ? block.ansiSpans : []);
+
+  const row = [];
+  let col = 0;
+  let charIdx = 0;
+  let spanIdx = 0;
+
+  const getStyleAt = (idx) => {
+    while (spanIdx < spans.length && spans[spanIdx] && spans[spanIdx].end <= idx) {
+      spanIdx++;
+    }
+    const sp = spans[spanIdx];
+    if (sp && idx >= sp.start && idx < sp.end) {
+      return {
+        fg: typeof sp.fg === 'number' ? sp.fg : 7,
+        bg: typeof sp.bg === 'number' ? sp.bg : 0,
+      };
+    }
+    return { fg: 7, bg: 0 };
+  };
+
+  for (const ch of plainText) {
+    if (col >= safeCols) break;
+    const width = bbsColumns(ch) >= 2 ? 2 : 1;
+    const { fg, bg } = getStyleAt(charIdx);
+    if (width === 2 && col + 1 < safeCols) {
+      row.push({ ch, isLeadByte: true, isTrailByte: false, fg, bg, underLine: false });
+      row.push({ ch: '', isLeadByte: false, isTrailByte: true, fg, bg, underLine: false });
+      col += 2;
+    } else if (width === 1) {
+      row.push({ ch, isLeadByte: false, isTrailByte: false, fg, bg, underLine: false });
+      col += 1;
+    } else {
+      break;
+    }
+    charIdx++;
+  }
+
+  while (col < safeCols) {
+    const { fg, bg } = getStyleAt(charIdx);
+    row.push({ ch: ' ', isLeadByte: false, isTrailByte: false, fg, bg, underLine: false });
+    col++;
+    charIdx++;
+  }
+  return row;
+}
+
+/**
+ * Classifies a single ArticleReader body block as 'blank', 'prose', 'tabular', or 'strong'
+ * (ANSI art, box-drawing, dividers, or background-colored banners/tables).
+ */
+export function classifyFormattedLine(block) {
+  const rawText = String(block?.text ?? '');
+  const parsed = parseLiteralAnsiLine(rawText);
+  const plainText = parsed.plainText;
+  const spans = parsed.spans.length > 0
+    ? parsed.spans
+    : (Array.isArray(block?.ansiSpans) ? block.ansiSpans : []);
+
+  let hasBgSpan = false;
+  let bgSpanCols = 0;
+  let maxBgEnd = 0;
+  let colorSpanCount = 0;
+  for (const sp of spans) {
+    if (!sp) continue;
+    const fg = typeof sp.fg === 'number' ? sp.fg : 7;
+    const bg = typeof sp.bg === 'number' ? sp.bg : 0;
+    if (fg !== 7 || bg !== 0) colorSpanCount++;
+    if (bg >= 1) {
+      hasBgSpan = true;
+      bgSpanCols += Math.max(0, (sp.end || 0) - (sp.start || 0));
+      if ((sp.end || 0) > maxBgEnd) maxBgEnd = sp.end;
+    }
+  }
+
+  const cols = Math.min(80, Math.max(bbsColumns(plainText), maxBgEnd));
+  if (!plainText.trim() && !hasBgSpan) {
+    return { kind: 'blank', cols, boxBlockCount: 0, hasBgSpan: false, bgSpanCols: 0, colorSpanCount: 0, isShortColoredHeading: false };
+  }
+  if (/^\s*(?:--|※\s*(?:發信站|文章網址|編輯))/.test(plainText)) {
+    return { kind: 'prose', cols, boxBlockCount: 0, hasBgSpan, bgSpanCols, colorSpanCount, isShortColoredHeading: false };
+  }
+
+  const boxBlockCount = (plainText.match(/[\u2500-\u257F\u2580-\u259F]/g) || []).length;
+  const isDivider = /^[\s=\-~_*─═━┄┅┈┉+|:]+$/.test(plainText) && plainText.replace(/\s/g, '').length >= 10;
+  const pipeCount = (plainText.match(/\S\s*[│┃|]\s*\S/g) || []).length;
+  const multiSpaceGaps = (plainText.match(/\S {2,}(?=\S)/g) || []).length;
+  const leadingSpaces = (plainText.match(/^ +/) || [''])[0].length;
+  const trimmed = plainText.trim();
+  const isShortColoredHeading = colorSpanCount >= 1
+    && trimmed.length > 0
+    && trimmed.length <= 32
+    && !/[。！？，、]/.test(trimmed);
+
+  if (boxBlockCount >= 2 || isDivider || pipeCount >= 2 || (hasBgSpan && (bgSpanCols >= 10 || colorSpanCount >= 2))) {
+    return { kind: 'strong', cols, boxBlockCount, hasBgSpan, bgSpanCols, colorSpanCount, isShortColoredHeading };
+  }
+  if (
+    (multiSpaceGaps >= 2 && cols >= 24)
+    || (pipeCount >= 1 && multiSpaceGaps >= 1 && cols >= 20)
+    || (colorSpanCount >= 3 && multiSpaceGaps >= 1 && cols >= 20)
+    || (leadingSpaces >= 4 && !/^\s*[>:※]/.test(plainText) && (colorSpanCount >= 1 || /[★☆◆◇■□●○▲▼]/.test(plainText)))
+  ) {
+    return { kind: 'tabular', cols, boxBlockCount, hasBgSpan, bgSpanCols, colorSpanCount, isShortColoredHeading };
+  }
+  return { kind: 'prose', cols, boxBlockCount, hasBgSpan, bgSpanCols, colorSpanCount, isShortColoredHeading };
+}
+
+/**
+ * Groups contiguous ANSI art / box-drawing / columnar table blocks into proportional
+ * formatted runs (bridging a single blank line between sections like East/West standings).
+ */
+export function groupBodyBlocksIntoRuns(blocks) {
+  if (!Array.isArray(blocks) || blocks.length === 0) return [];
+  const meta = blocks.map((block) => ({ block, info: classifyFormattedLine(block) }));
+  const runs = [];
+  let i = 0;
+
+  const isFormatted = (info) => info.kind === 'strong' || info.kind === 'tabular';
+  const canStartOrBridgeHeading = (info) => info.isShortColoredHeading;
+
+  while (i < meta.length) {
+    const cur = meta[i];
+    const startsWithHeading = canStartOrBridgeHeading(cur.info)
+      && i + 1 < meta.length
+      && (isFormatted(meta[i + 1].info) || (meta[i + 1].info.kind === 'blank' && i + 2 < meta.length && isFormatted(meta[i + 2].info)));
+    if (!isFormatted(cur.info) && !startsWithHeading) {
+      runs.push({ kind: 'line', block: cur.block });
+      i++;
+      continue;
+    }
+
+    const start = i;
+    let formattedCount = 0;
+    let totalBoxChars = 0;
+    let bgLines = 0;
+    let maxLineCols = 0;
+    let hasSingleStrongQual = false;
+    let j = i;
+
+    while (j < meta.length) {
+      const item = meta[j];
+      if (isFormatted(item.info)) {
+        formattedCount++;
+        totalBoxChars += item.info.boxBlockCount;
+        if (item.info.hasBgSpan) bgLines++;
+        if (item.info.cols > maxLineCols) maxLineCols = item.info.cols;
+        if (item.info.kind === 'strong' && (item.info.boxBlockCount >= 4 || item.info.bgSpanCols >= 16)) {
+          hasSingleStrongQual = true;
+        }
+        j++;
+        continue;
+      }
+      // Bridge short colored ANSI headings (e.g. "Starting Lineup") when adjacent to formatted lines
+      if (
+        canStartOrBridgeHeading(item.info)
+        && (
+          (j + 1 < meta.length && isFormatted(meta[j + 1].info))
+          || (j + 2 < meta.length && meta[j + 1].info.kind === 'blank' && isFormatted(meta[j + 2].info))
+        )
+      ) {
+        if (item.info.cols > maxLineCols) maxLineCols = item.info.cols;
+        j++;
+        continue;
+      }
+      // Bridge at most 1 blank line between two formatted lines (or leading heading -> formatted line)
+      if (
+        item.info.kind === 'blank'
+        && j + 1 < meta.length
+        && (isFormatted(meta[j + 1].info) || canStartOrBridgeHeading(meta[j + 1].info))
+      ) {
+        // Ensure a bridged blank -> heading really leads to a formatted block
+        if (isFormatted(meta[j + 1].info) || (j + 2 < meta.length && isFormatted(meta[j + 2].info))) {
+          j++;
+          continue;
+        }
+      }
+      break;
+    }
+
+    let end = j;
+    while (end > start && meta[end - 1].info.kind === 'blank') end--;
+
+    if (formattedCount >= 2 || hasSingleStrongQual) {
+      const runBlocks = meta.slice(start, end).map((x) => x.block);
+      const maxCols = Math.max(40, Math.min(84, maxLineCols));
+      const label = (totalBoxChars >= 4 || bgLines >= 2) ? '🎨 ANSI 圖文' : '📊 表格原貌';
+      runs.push({ kind: 'formatted', blocks: runBlocks, maxCols, label });
+      i = end;
+    } else {
+      for (let k = start; k < end; k++) {
+        runs.push({ kind: 'line', block: meta[k].block });
+      }
+      i = end;
+    }
+  }
+
+  return runs;
+}
+
 export class ArticleParser {
   static parseNewCommentMeta(metaStr) {
     const trimmed = String(metaStr || '').trim();
@@ -37,9 +341,55 @@ export class ArticleParser {
     return Boolean(this.parseNewRawCommentLine(line));
   }
 
+  static parseNewInlineCommentLine(line, { allowOpWithoutId = false, allowNarrow = false, opAuthor = '' } = {}) {
+    if (!line || typeof line !== 'string') return null;
+    if (/確定\s*\[[yY]\/[nN]\]|確定要送出|瀏覽\s+第\s+\d+|目前顯示\s*[:：]/.test(line)) return null;
+
+    const fullMeta = line.match(/(?:\s+(?:推|噓|→))?(?:\s+(\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F:]{7,}))?\s+(\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\s+\d{1,2}:\d{2})\s+#(~)?(\d+)\s*$/);
+    const narrowMeta = (!fullMeta && allowNarrow) ? line.match(/\s+#(~)?(\d+)\s*$/) : null;
+    const meta = fullMeta || narrowMeta;
+    if (!meta) return null;
+
+    const ip = fullMeta ? (fullMeta[1] || '') : '';
+    const time = fullMeta ? (fullMeta[2] || '') : '';
+    const isEdited = Boolean(fullMeta ? fullMeta[3] : narrowMeta[1]);
+    const seq = parseInt(fullMeta ? fullMeta[4] : narrowMeta[2], 10);
+    const bodyPart = line.slice(0, meta.index);
+
+    const userMatch = bodyPart.match(/^\s*(?:([推噓→])\s+)?([a-zA-Z][a-zA-Z0-9_]{1,11})(!)?\s*[:：]\s*(.*)$/);
+    if (userMatch) {
+      const themeHint = userMatch[1] === '推' ? 'classic-p1' : (userMatch[1] === '→' ? 'classic-p2' : 'modern');
+      return {
+        user: userMatch[2],
+        isDeleted: Boolean(userMatch[3]),
+        content: userMatch[4].trimEnd(),
+        ip,
+        time,
+        isEdited,
+        seq,
+        themeHint,
+      };
+    }
+
+    if (fullMeta && allowOpWithoutId && opAuthor && !/^\s*※/.test(bodyPart) && bodyPart.trim().length > 0) {
+      return {
+        user: opAuthor,
+        isDeleted: false,
+        content: bodyPart.trimEnd(),
+        ip,
+        time,
+        isEdited,
+        seq,
+        themeHint: 'classic-p1-op',
+      };
+    }
+
+    return null;
+  }
+
   static parseNewFormattedCommentHeader(line, { allowNarrow = false } = {}) {
     if (!line || typeof line !== 'string') return null;
-    const m = line.match(/^\s{0,2}([a-zA-Z][a-zA-Z0-9_]{1,11})(!)?\s{2,}(?:(\d{1,3}(?:\.\d{1,3}){3})\s+)?(?:(\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\s+\d{1,2}:\d{2})\s+)?\[(~)?(\d+)\]\s*$/);
+    const m = line.match(/^\s{0,2}([a-zA-Z][a-zA-Z0-9_]{1,11})(!)?\s{2,}(?:(\d{1,3}(?:\.\d{1,3}){3})\s+)?(?:(\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\s+\d{1,2}:\d{2})\s+)?(?:\[(~)?(\d+)\]|#(~)?(\d+))\s*$/);
     if (!m) return null;
     if (!m[3] && !m[4] && !allowNarrow) return null;
     return {
@@ -47,8 +397,8 @@ export class ArticleParser {
       isDeleted: Boolean(m[2]),
       ip: m[3] || '',
       time: m[4] || '',
-      isEdited: Boolean(m[5]),
-      seq: parseInt(m[6], 10),
+      isEdited: Boolean(m[5] || m[7]),
+      seq: parseInt(m[6] || m[8], 10),
     };
   }
 
@@ -73,7 +423,7 @@ export class ArticleParser {
     return this.parseLines(rawLines, { columns: buf.cols });
   }
 
-  static parseLines(lines, { columns = 80 } = {}) {
+  static parseLines(lines, { columns = 80, lineColors = null, lineCells = null } = {}) {
     let author = '';
     let title = '';
     let time = '';
@@ -90,6 +440,7 @@ export class ArticleParser {
 
     let inHeader = true;
     let activeRawComment = null;
+    let activeInlineComment = null;
     let activeFormattedComment = null;
     let formattedBaseIndent = 0;
 
@@ -156,8 +507,14 @@ export class ArticleParser {
 
       // Only exact standalone footer lines before comments may identify this article.
       // Bare links and quoted/comment text are never navigation identities.
+      const opAuthor = author ? (author.match(/^([a-zA-Z][a-zA-Z0-9_]{1,11})/)?.[1] || '') : '';
       const rawCommentHeader = this.parseNewRawCommentLine(line);
-      if (/^\s*([推噓→])\s+[a-zA-Z0-9_-]+\s*[:：]/.test(line) || rawCommentHeader) reachedPushes = true;
+      const inlineCommentHeader = this.parseNewInlineCommentLine(line, {
+        allowOpWithoutId: footerStart >= 0 || reachedPushes,
+        allowNarrow: footerStart >= 0 || reachedPushes,
+        opAuthor,
+      });
+      if (/^\s*([推噓→])\s+[a-zA-Z0-9_-]+\s*[:：]/.test(line) || rawCommentHeader || inlineCommentHeader) reachedPushes = true;
       if (!reachedPushes && /^\s*※\s*發信站\s*[:：]/.test(line)) footerStart = i;
       const explicitUrlMatch = !reachedPushes && line.match(/^\s*※\s*文章網址\s*[:：]\s*(https?:\/\/(?:www\.)?ptt\.cc\/bbs\/([a-zA-Z0-9_-]{1,32})\/(M\.\d{1,10}\.A(?:\.[0-9A-Fa-f]{3})?)\.html)\s*$/i);
       if (explicitUrlMatch && (!board || board === 'BBS' || board.trim().toLowerCase() === explicitUrlMatch[2].toLowerCase())) {
@@ -167,6 +524,7 @@ export class ArticleParser {
       // 1a. New PTT raw comment format header: |user|line1|IP MM/DD/YYYY HH:MM|[~]seq
       if (rawCommentHeader) {
         activeFormattedComment = null;
+        activeInlineComment = null;
         inHeader = false;
         reachedPushes = true;
         pushStats.comment++;
@@ -208,11 +566,89 @@ export class ArticleParser {
         activeRawComment = null;
       }
 
+      // 1c. New PTT inline comment format (all 4 display themes with trailing #N / #~N)
+      if (inlineCommentHeader) {
+        activeFormattedComment = null;
+        activeRawComment = null;
+        inHeader = false;
+        reachedPushes = true;
+        pushStats.comment++;
+        const commentObj = {
+          sourceLine: i,
+          repairColumns: 0,
+          floor: inlineCommentHeader.seq,
+          floorLabel: inlineCommentHeader.isEdited ? `~${inlineCommentHeader.seq}F` : `${inlineCommentHeader.seq}F`,
+          commentFormat: 'new-inline',
+          commentSeq: inlineCommentHeader.seq,
+          isEdited: inlineCommentHeader.isEdited,
+          isDeleted: inlineCommentHeader.isDeleted || this.isNewCommentDeletedText(inlineCommentHeader.content),
+          tag: '留言',
+          user: inlineCommentHeader.user,
+          content: inlineCommentHeader.content,
+          time: inlineCommentHeader.time,
+          ip: inlineCommentHeader.ip,
+          images: this.extractImageUrls(inlineCommentHeader.content),
+          youtubes: this.extractYoutubeUrls(inlineCommentHeader.content),
+          endLine: i,
+        };
+        pushList.push(commentObj);
+        activeInlineComment = commentObj;
+        continue;
+      }
+
+      // 1d. New PTT inline comment continuation lines (all 4 display themes)
+      if (activeInlineComment) {
+        if (!line.trim() || /^\s*※\s/.test(line)) {
+          activeInlineComment = null;
+        } else {
+          let contText = null;
+          const activeUserLower = activeInlineComment.user.toLowerCase();
+          const arrowOnlyMatch = line.match(/^\s*→\s{2,}(.+)$/);
+          const classicP1Cont = line.match(/^\s*→\s+([a-zA-Z][a-zA-Z0-9_]{1,11})\s*[:：]\s*(.*)$/);
+          const classicP2Cont = line.match(/^\s{1,4}([a-zA-Z][a-zA-Z0-9_]{1,11})\s*[:：]\s*(.*)$/);
+          const pureIndentCont = line.match(/^\s{2,}(\S.*)$/);
+
+          if (arrowOnlyMatch && !classicP1Cont) {
+            contText = arrowOnlyMatch[1].trimEnd();
+          } else if (
+            classicP1Cont
+            && classicP1Cont[1].toLowerCase() === activeUserLower
+            && !/\d{1,2}\/\d{1,2}\s+\d{1,2}:\d{2}\s*$/.test(line)
+          ) {
+            contText = classicP1Cont[2].trimEnd();
+          } else if (
+            classicP2Cont
+            && classicP2Cont[1].toLowerCase() === activeUserLower
+          ) {
+            contText = classicP2Cont[2].trimEnd();
+          } else if (
+            pureIndentCont
+            && !/^\s*[推噓→]\s+[a-zA-Z0-9_-]+\s*[:：]/.test(line)
+            && !/^\s{1,4}[a-zA-Z][a-zA-Z0-9_]{1,11}\s*[:：]/.test(line)
+          ) {
+            contText = pureIndentCont[1].trimEnd();
+          }
+
+          if (contText !== null) {
+            activeInlineComment.content = activeInlineComment.content
+              ? `${activeInlineComment.content}\n${contText}`
+              : contText;
+            activeInlineComment.endLine = i;
+            activeInlineComment.isDeleted = activeInlineComment.isDeleted
+              || this.isNewCommentDeletedText(activeInlineComment.content);
+            appendMediaFromLine(activeInlineComment, contText);
+            continue;
+          }
+          activeInlineComment = null;
+        }
+      }
+
       // Detect Legacy PTT Push Comments (推 / 噓 / →)
       // Format: "推 user: comment message                 08/15 22:30"
       const pushMatch = line.match(/^\s*([推噓→])\s+([a-zA-Z0-9_-]+)\s*[:：]\s*(.*)$/);
       if (pushMatch) {
         activeFormattedComment = null;
+        activeInlineComment = null;
         const tag = pushMatch[1];
         const user = pushMatch[2];
         let rest = pushMatch[3].trimEnd();
@@ -317,8 +753,15 @@ export class ArticleParser {
         activeFormattedComment = null;
       }
 
-      bodyBlocks.push({ type: 'line', text: line, sourceLine: i,
-        images: this.extractImageUrls(line), youtubes: this.extractYoutubeUrls(line) });
+      bodyBlocks.push({
+        type: 'line',
+        text: line,
+        sourceLine: i,
+        ansiSpans: Array.isArray(lineColors) ? (lineColors[i] || null) : null,
+        cellRow: Array.isArray(lineCells) ? (lineCells[i] || null) : null,
+        images: this.extractImageUrls(line),
+        youtubes: this.extractYoutubeUrls(line),
+      });
     }
 
     const applyRepair = (first, second, repair) => {
@@ -428,7 +871,19 @@ export class ArticleReaderModal {
     this.onShowToast = null;
     this.onToggleBookmark = null;
     this.onJumpToAid = null;
+    this.onOpenPushHelper = null;
+    this.onReplyMail = null;
+    this.onClose = null;
+    this.onShowGestureBadge = null;
+    this.getSwipeMode = () => 'arrow';
     this.isArticleSaved = null;
+    this.activeTab = null;
+    this.openedFromList = false;
+    this.isMail = false;
+    this.isNavigatingArticle = false;
+    this._crawlGen = 0;
+    this.readerSwipeCtrl = null;
+    this.lightboxSwipeCtrl = null;
     this.isSnapshotMode = false;
     this.snapshotMeta = null;
     this.selectedGalleryUrls?.clear?.();
@@ -492,6 +947,7 @@ export class ArticleReaderModal {
           <button id="reader-summary-btn" class="btn-reader-action btn-reader-summary" title="使用 AI 生成文章重點與推文懶人包">✨ AI 懶人包</button>
           <button id="reader-jump-push-btn" class="btn-reader-action" title="快速捲動至推文區">💬 跳至留言</button>
           <button id="reader-copy-btn" class="btn-reader-action" title="複製文章連結與內容">📋 複製內容</button>
+          <button type="button" id="reader-terminal-btn" class="btn-reader-action btn-reader-terminal" title="切換回原始終端機畫面">🖥️ 終端</button>
         </div>
       </div>
       <div class="reader-body-scroll" id="reader-scroll-container">
@@ -550,6 +1006,25 @@ export class ArticleReaderModal {
           </div>
         </div>
       </div>
+      <div id="reader-mobile-dock" class="reader-mobile-dock" role="region" aria-label="好讀版操作列">
+        <div class="reader-mobile-tools" role="region" aria-label="文章工具">
+          <button type="button" id="reader-m-reply-btn" class="reader-mobile-pill reader-mobile-pill-reply hidden">↩️ 回信</button>
+          <button type="button" id="reader-m-reply-article-btn" class="reader-mobile-pill reader-mobile-pill-reply hidden">↩️ 回文</button>
+          <button type="button" id="reader-m-push-jump-btn" class="reader-mobile-pill">💬 留言</button>
+          <button type="button" id="reader-m-push-write-btn" class="reader-mobile-pill">✏️ 推文</button>
+          <button type="button" id="reader-m-summary-btn" class="reader-mobile-pill reader-mobile-pill-summary">✨ 懶人包</button>
+          <button type="button" id="reader-m-bookmark-btn" class="reader-mobile-pill">🔖 收藏</button>
+          <button type="button" id="reader-m-gallery-btn" class="reader-mobile-pill hidden">🖼️ 相簿 <span id="reader-m-gallery-count">0</span></button>
+          <button type="button" id="reader-m-live-chat-btn" class="reader-mobile-pill">📺 實況</button>
+          <button type="button" id="reader-m-copy-btn" class="reader-mobile-pill">📋 複製</button>
+        </div>
+        <div class="reader-mobile-nav" role="navigation" aria-label="文章導覽">
+          <button type="button" id="reader-m-back-btn" class="reader-mobile-nav-btn">← 返回列表</button>
+          <button type="button" id="reader-m-prev-btn" class="reader-mobile-nav-btn">‹ 上一篇</button>
+          <button type="button" id="reader-m-next-btn" class="reader-mobile-nav-btn">下一篇 ›</button>
+          <button type="button" id="reader-m-terminal-btn" class="reader-mobile-nav-btn">🖥️ 原畫面</button>
+        </div>
+      </div>
       <button id="reader-scroll-top-btn" class="reader-floating-btn hidden" title="回到頂端">🔝</button>
     `;
 
@@ -569,6 +1044,7 @@ export class ArticleReaderModal {
             <span id="lightbox-source" class="lightbox-source hidden"></span>
           </div>
           <div class="lightbox-actions">
+            <button type="button" class="lightbox-close" title="關閉 (ESC)" aria-label="關閉">&times;</button>
             <button type="button" id="lightbox-select-btn" class="lightbox-tool-btn" title="勾選此圖片以便批次存檔">☐ 勾選</button>
             <button type="button" id="lightbox-select-all-btn" class="lightbox-tool-btn hidden" title="全選或取消全選相簿圖片">全選</button>
             <button type="button" id="lightbox-save-one-btn" class="lightbox-tool-btn" title="下載目前顯示的原圖">💾 存這張</button>
@@ -576,7 +1052,6 @@ export class ArticleReaderModal {
             <button type="button" id="lightbox-save-all-btn" class="lightbox-tool-btn hidden" title="將相簿所有可見圖片打包為 ZIP 下載">📦 全部存檔</button>
             <button type="button" id="lightbox-zoom-btn" class="lightbox-tool-btn" title="切換放大檢視">🔍 放大</button>
             <button type="button" id="lightbox-open-btn" class="lightbox-tool-btn" title="在瀏覽器開啟原圖">↗ 原圖</button>
-            <button type="button" class="lightbox-close" title="關閉 (ESC)" aria-label="關閉">&times;</button>
           </div>
         </div>
         <div class="lightbox-stage">
@@ -607,35 +1082,62 @@ export class ArticleReaderModal {
     this.lightboxEl = lightbox;
 
     // Wire Events
-    document.getElementById('reader-close-btn')?.addEventListener('click', () => this.close());
-    document.getElementById('reader-font-dec')?.addEventListener('click', () => this.adjustFontSize(-2));
-    document.getElementById('reader-font-inc')?.addEventListener('click', () => this.adjustFontSize(2));
-    document.getElementById('reader-copy-btn')?.addEventListener('click', () => this.copyArticle());
-    document.getElementById('reader-gallery-btn')?.addEventListener('click', () => this.openGallery(0));
-    document.getElementById('reader-bookmark-btn')?.addEventListener('click', () => {
+    const closeBackToList = () => this.close({ returnToList: this.openedFromList && !this.isSnapshotMode });
+    const switchToTerminal = () => this.close({ returnToList: false, switchToTerminal: true });
+    const toggleBookmark = () => {
       if (this.currentArticle && this.onToggleBookmark) {
         this.onToggleBookmark(this.currentArticle);
         this.updateBookmarkButton();
       }
-    });
+    };
+    const scrollToPushes = () => {
+      document.getElementById('reader-push-section')?.scrollIntoView({ behavior: 'smooth' });
+    };
+
+    document.getElementById('reader-close-btn')?.addEventListener('click', closeBackToList);
+    document.getElementById('reader-m-back-btn')?.addEventListener('click', closeBackToList);
+    document.getElementById('reader-terminal-btn')?.addEventListener('click', switchToTerminal);
+    document.getElementById('reader-m-terminal-btn')?.addEventListener('click', switchToTerminal);
+    document.getElementById('reader-m-prev-btn')?.addEventListener('click', () => { void this.navigateArticle('prev'); });
+    document.getElementById('reader-m-next-btn')?.addEventListener('click', () => { void this.navigateArticle('next'); });
+    document.getElementById('reader-font-dec')?.addEventListener('click', () => this.adjustFontSize(-2));
+    document.getElementById('reader-font-inc')?.addEventListener('click', () => this.adjustFontSize(2));
+    document.getElementById('reader-copy-btn')?.addEventListener('click', () => this.copyArticle());
+    document.getElementById('reader-m-copy-btn')?.addEventListener('click', () => this.copyArticle());
+    document.getElementById('reader-gallery-btn')?.addEventListener('click', () => this.openGallery(0));
+    document.getElementById('reader-m-gallery-btn')?.addEventListener('click', () => this.openGallery(0));
+    document.getElementById('reader-bookmark-btn')?.addEventListener('click', toggleBookmark);
+    document.getElementById('reader-m-bookmark-btn')?.addEventListener('click', toggleBookmark);
     document.getElementById('reader-snapshot-jump-btn')?.addEventListener('click', () => {
       const meta = this.snapshotMeta || this.currentArticle;
       if (meta?.aid && meta?.board) {
-        this.close();
+        this.close({ returnToList: false });
         this.onJumpToAid?.(`${meta.aid} (${meta.board})`);
       }
     });
     document.getElementById('reader-live-chat-btn')?.addEventListener('click', () => {
       this.onOpenLiveChat?.(this.currentArticle);
     });
+    document.getElementById('reader-m-live-chat-btn')?.addEventListener('click', () => {
+      this.onOpenLiveChat?.(this.currentArticle);
+    });
     document.getElementById('reader-summary-btn')?.addEventListener('click', () => this.toggleSummary());
+    document.getElementById('reader-m-summary-btn')?.addEventListener('click', () => this.toggleSummary());
     document.getElementById('summary-close-btn')?.addEventListener('click', () => this.hideSummary());
     document.getElementById('summary-refresh-btn')?.addEventListener('click', () => this.loadSummary(true));
+    document.getElementById('reader-m-push-write-btn')?.addEventListener('click', () => {
+      this.onOpenPushHelper?.();
+    });
+    document.getElementById('reader-m-reply-btn')?.addEventListener('click', () => {
+      this.onReplyMail?.(this.currentArticle, this.activeTab);
+    });
+    document.getElementById('reader-m-reply-article-btn')?.addEventListener('click', () => {
+      this.onReplyArticle?.(this.currentArticle, this.activeTab);
+    });
 
     // Jump to push section
-    document.getElementById('reader-jump-push-btn')?.addEventListener('click', () => {
-      document.getElementById('reader-push-section')?.scrollIntoView({ behavior: 'smooth' });
-    });
+    document.getElementById('reader-jump-push-btn')?.addEventListener('click', scrollToPushes);
+    document.getElementById('reader-m-push-jump-btn')?.addEventListener('click', scrollToPushes);
 
     // Scroll to top
     const scrollTopBtn = document.getElementById('reader-scroll-top-btn');
@@ -655,6 +1157,20 @@ export class ArticleReaderModal {
     // Delegated hover preview for push thumbnails (.push-inline-img); click still opens fullscreen lightbox
     const pushListEl = modal.querySelector('#push-list');
     this.bindPushHoverPreview(pushListEl);
+
+    // Delegated click handler for image-host links so tapping displays inline (or opens lightbox) instead of leaving the app
+    scrollContainer?.addEventListener('click', (e) => {
+      const link = e?.target?.closest?.('a.reader-img-link, .reader-img-caption a, a.reader-link');
+      if (!link || link.classList?.contains?.('reader-aid-link')) return;
+      const rawUrl = link.dataset?.imgUrl || link.getAttribute?.('href') || link.href || '';
+      if (
+        link.classList?.contains?.('reader-img-link')
+        || link.closest?.('.reader-img-caption')
+        || isImageUrl(rawUrl)
+      ) {
+        this.handleReaderImageLinkClick(link, e);
+      }
+    });
 
     // Push filter tabs
     modal.querySelectorAll('.push-filter-btn').forEach((btn) => {
@@ -755,9 +1271,13 @@ export class ArticleReaderModal {
         return;
       }
       if (e.key === 'Escape') {
+        if (document.querySelector?.('#mail-composer-modal:not(.hidden), #article-composer-modal:not(.hidden)')) {
+          return;
+        }
         this.close();
       }
     });
+
 
     this.applyFontSize();
   }
@@ -833,6 +1353,7 @@ export class ArticleReaderModal {
 
     pushListEl.addEventListener('mouseover', (e) => {
       if (!this.isOpen) return;
+      if (typeof document !== 'undefined' && document.body?.classList?.contains?.('is-mobile')) return;
       const img = findPushImg(e?.target);
       if (!img || img.classList?.contains?.('push-img-broken')) return;
       const previewUrl = img.dataset?.previewUrl || img.src;
@@ -960,21 +1481,34 @@ export class ArticleReaderModal {
   }
 
   updateGalleryButton() {
+    const count = this.collectVisibleGalleryImages().length;
     const btn = document.getElementById('reader-gallery-btn');
     const countEl = document.getElementById('reader-gallery-count');
-    if (!btn) return;
-    const count = this.collectVisibleGalleryImages().length;
-    if (countEl) countEl.textContent = String(count);
-    btn.classList.toggle('hidden', count === 0);
+    if (btn) {
+      if (countEl) countEl.textContent = String(count);
+      btn.classList.toggle('hidden', count === 0);
+    }
+    const mBtn = document.getElementById('reader-m-gallery-btn');
+    const mCountEl = document.getElementById('reader-m-gallery-count');
+    if (mBtn) {
+      if (mCountEl) mCountEl.textContent = String(count);
+      mBtn.classList.toggle('hidden', count === 0);
+    }
   }
 
   updateBookmarkButton() {
-    const btn = document.getElementById('reader-bookmark-btn');
-    if (!btn) return;
     const saved = Boolean(this.currentArticle && this.isArticleSaved?.(this.currentArticle));
-    btn.classList.toggle('active', saved);
-    btn.textContent = saved ? '🔖 已收藏' : '🔖 收藏';
-    btn.title = saved ? '點擊管理或移除收藏' : '收藏此文章並儲存本機離線快照';
+    const btn = document.getElementById('reader-bookmark-btn');
+    if (btn) {
+      btn.classList.toggle('active', saved);
+      btn.textContent = saved ? '🔖 已收藏' : '🔖 收藏';
+      btn.title = saved ? '點擊管理或移除收藏' : '收藏此文章並儲存本機離線快照';
+    }
+    const mBtn = document.getElementById('reader-m-bookmark-btn');
+    if (mBtn) {
+      mBtn.classList.toggle('active', saved);
+      mBtn.textContent = saved ? '🔖 已收藏' : '🔖 收藏';
+    }
   }
 
   openGallery(startIndex = 0) {
@@ -1322,6 +1856,12 @@ export class ArticleReaderModal {
         btn.textContent = '✅ 已複製！';
         setTimeout(() => { btn.textContent = orig; }, 1800);
       }
+      const mBtn = document.getElementById('reader-m-copy-btn');
+      if (mBtn) {
+        const origM = mBtn.textContent;
+        mBtn.textContent = '✅ 已複製';
+        setTimeout(() => { mBtn.textContent = origM; }, 1800);
+      }
     });
   }
 
@@ -1339,10 +1879,126 @@ export class ArticleReaderModal {
     return rawLines;
   }
 
+  /**
+   * Extracts contiguous ANSI fg/bg color spans per row aligned 1:1 with getScreenLines(buf).
+   * Returns null per row when the row uses only default fg=7, bg=0.
+   */
+  getScreenLineColors(buf) {
+    if (!buf?.lines) return [];
+    const result = [];
+    for (let r = 0; r < buf.rows; r++) {
+      const row = buf.lines[r];
+      if (!row) { result.push(null); continue; }
+      const spans = [];
+      let charIdx = 0;
+      let active = null;
+      for (let c = 0; c < buf.cols; c++) {
+        const cell = row[c];
+        if (!cell || cell.isTrailByte) continue;
+        const rawFg = typeof cell.getFg === 'function' ? cell.getFg() : (typeof cell.fg === 'number' ? cell.fg : 7);
+        const rawBg = typeof cell.getBg === 'function' ? cell.getBg() : (typeof cell.bg === 'number' ? cell.bg : 0);
+        const fg = typeof rawFg === 'number' && rawFg >= 0 && rawFg <= 15 ? rawFg : 7;
+        const bg = typeof rawBg === 'number' && rawBg >= 0 && rawBg <= 7 ? rawBg : 0;
+        const isColored = fg !== 7 || bg !== 0;
+        if (isColored) {
+          if (active && active.fg === fg && active.bg === bg && active.end === charIdx) {
+            active.end = charIdx + 1;
+          } else {
+            if (active) spans.push(active);
+            active = { start: charIdx, end: charIdx + 1, fg, bg };
+          }
+        } else if (active) {
+          spans.push(active);
+          active = null;
+        }
+        charIdx++;
+      }
+      if (active) spans.push(active);
+      result.push(spans.length > 0 ? spans : null);
+    }
+    return result;
+  }
+
+  /**
+   * Clones exact TermBuf cells per row (preserving lead/trail bytes, split-color 雙色字,
+   * and fg/bg/underline attributes) for pixel-perfect Canvas rendering in Article Reader.
+   */
+  getScreenLineCells(buf) {
+    if (!buf?.lines) return [];
+    const result = [];
+    for (let r = 0; r < buf.rows; r++) {
+      const row = buf.lines[r];
+      if (!row) { result.push(null); continue; }
+      const cloned = [];
+      for (let c = 0; c < buf.cols; c++) {
+        const cell = row[c];
+        if (!cell) {
+          cloned.push({ ch: ' ', isLeadByte: false, isTrailByte: false, fg: 7, bg: 0, underLine: false });
+          continue;
+        }
+        const fg = typeof cell.getFg === 'function' ? cell.getFg() : (cell.fg ?? 7);
+        const bg = typeof cell.getBg === 'function' ? cell.getBg() : (cell.bg ?? 0);
+        cloned.push({
+          ch: cell.ch || ' ',
+          isLeadByte: Boolean(cell.isLeadByte),
+          isTrailByte: Boolean(cell.isTrailByte),
+          fg,
+          bg,
+          underLine: Boolean(cell.underLine),
+        });
+      }
+      result.push(cloned);
+    }
+    return result;
+  }
+
+  isNonArticleListOrMenuScreen(lines, bbsState = '') {
+    if (!Array.isArray(lines)) return false;
+    const head = lines.slice(0, 5);
+    const footer = lines.slice(20, 24);
+    const hasAuthorOrTitleHeader = head.some((l) => /^\s*(?:作者(?:\s*[:：]\s*|\s+)|發信人(?:\s*[:：]\s*|\s+)|寄信人(?:\s*[:：]\s*|\s+)|標題(?:\s*[:：]\s*|\s+))/.test(l));
+    const hasListFooter = footer.some((l) => /文章選讀|文章列表|\[→\]閱讀/.test(l));
+    const hasReadingFooter = !hasListFooter && footer.some((l) => /瀏覽\s+第\s+\d+\/\d+\s+頁|目前顯示\s*[:：]|\(\s*\d+%\)|\(y\)回應|\(r\)回信|\(F\)轉寄|※\s*文章網址/.test(l));
+    if (hasAuthorOrTitleHeader || hasReadingFooter) return false;
+    if (['article-list', 'board-list', 'mail-list', 'main-menu', 'digest-list'].includes(bbsState)) return true;
+
+    const row0 = String(lines[0] || '');
+    const top = lines.slice(0, 4).join('\n');
+    const bottom = lines.slice(-3).join('\n');
+    if (
+      /看板《[^》]+》|【看板\s*[:：]/.test(row0)
+      && /編號\s+.*(?:日\s*期|作\s*者)|\[→\]閱讀|文章選讀/.test(`${top}\n${bottom}`)
+    ) {
+      return true;
+    }
+    if (/【\s*(?:主\s*功\s*能\s*表|我\s*的\s*最\s*愛|熱\s*門\s*看\s*板|分\s*類\s*看\s*板|私\s*人\s*信\s*件\s*區|精\s*華\s*公\s*[佈布]\s*欄)\s*】/.test(row0)) {
+      return true;
+    }
+    return false;
+  }
+
   isArticleScreen(lines) {
-    const headerCheck = lines.slice(0, 5).some((l) => /^\s*(?:作者(?:\s*[:：]\s*|\s+)|標題(?:\s*[:：]\s*|\s+)|看板(?:\s*[:：]\s*|\s+))/.test(l) || boardFromHeaderLine(l) !== null);
-    const footerCheck = lines.slice(20, 24).some((l) => /瀏覽\s+第\s+\d+\/\d+\s+頁|目前顯示\s*[:：]|\(\s*\d+%\)|\(y\)回應|\(F\)轉寄|※\s*文章網址/.test(l));
+    if (this.isNonArticleListOrMenuScreen(lines)) return false;
+    const headerCheck = lines.slice(0, 5).some((l) => /^\s*(?:作者(?:\s*[:：]\s*|\s+)|發信人(?:\s*[:：]\s*|\s+)|寄信人(?:\s*[:：]\s*|\s+)|標題(?:\s*[:：]\s*|\s+)|看板(?:\s*[:：]\s*|\s+))/.test(l) || boardFromHeaderLine(l) !== null);
+    const footerCheck = lines.slice(20, 24).some((l) => /瀏覽\s+第\s+\d+\/\d+\s+頁|目前顯示\s*[:：]|\(\s*\d+%\)|\(y\)回應|\(r\)回信|\(F\)轉寄|※\s*文章網址/.test(l));
     return headerCheck || footerCheck;
+  }
+
+  isMailScreen(lines) {
+    if (!Array.isArray(lines)) return false;
+    const head = lines.slice(0, 5);
+    const footer = lines.slice(20, 24);
+    const hasSender = head.some((l) => /^\s*(?:發信人|寄信人)(?:\s*[:：]|\s+)/.test(l));
+    const hasBoard = head.some((l) => /看板《|看板\s*[:：]|看板\s+\S+/.test(l) || boardFromHeaderLine(l) !== null);
+    const hasAuthor = head.some((l) => /^\s*作者(?:\s*[:：]|\s+)\S+/.test(l));
+    const hasPushHint = footer.some((l) => /\(X\)(?:推文|留言)/.test(l));
+    const hasMailFooter = footer.some((l) => /\(r\)回信|\(R\)回信|鴻雁往返|信件/.test(l));
+    const hasMailReplyOnlyFooter = !hasBoard && !hasPushHint && footer.some((l) => /\(y\)回應/.test(l));
+    const hasPttReadingFooter = footer.some((l) => /瀏覽\s+第\s*\d+|目前顯示\s*[:：]/.test(l));
+    return hasSender
+      || (!hasBoard && hasMailFooter)
+      || hasMailReplyOnlyFooter
+      || (hasAuthor && !hasBoard && hasPttReadingFooter && !hasPushHint);
   }
 
   waitForBufferUpdate(tab, timeoutMs = 400) {
@@ -1377,7 +2033,13 @@ export class ArticleReaderModal {
     const session = await this.getConnectionSession(tab.id);
     const send = data => this.sendToTab(tab.id, data, session);
     const allLinesMap = new Map(); // lineIndex -> text
+    const allColorsMap = new Map(); // lineIndex -> ansiSpans | null
+    const allCellsMap = new Map(); // lineIndex -> cloned cellRow | null
     const fallbackLines = [];
+    const fallbackColors = [];
+    const fallbackCells = [];
+    this._lastCrawledLineColors = null;
+    this._lastCrawledLineCells = null;
 
     // Rewind to top: Send Home key ('\x1b[1~')
     const updatePromise = this.waitForBufferUpdate(tab, 400);
@@ -1392,7 +2054,11 @@ export class ArticleReaderModal {
       if (!shouldContinue()) break;
       pageCount++;
       const screen = this.getScreenLines(tab.buf);
+      const screenColors = this.getScreenLineColors(tab.buf);
+      const screenCells = this.getScreenLineCells(tab.buf);
       const contentRows = screen.slice(0, 23); // lines 0..22
+      const contentColors = screenColors.slice(0, 23);
+      const contentCells = screenCells.slice(0, 23);
 
       // Check footer for line range (e.g. "目前顯示: 第 01~23 行" or "第 21~43 行")
       let lineRangeFound = false;
@@ -1403,6 +2069,8 @@ export class ArticleReaderModal {
           const startNum = parseInt(lineMatch[1], 10);
           contentRows.forEach((txt, idx) => {
             allLinesMap.set(startNum + idx, txt);
+            allColorsMap.set(startNum + idx, contentColors[idx] || null);
+            allCellsMap.set(startNum + idx, contentCells[idx] || null);
           });
           lineRangeFound = true;
           break;
@@ -1413,6 +2081,8 @@ export class ArticleReaderModal {
         // Fallback to overlap merging if line numbers not in footer
         if (fallbackLines.length === 0) {
           fallbackLines.push(...contentRows);
+          fallbackColors.push(...contentColors);
+          fallbackCells.push(...contentCells);
         } else {
           let overlap = 0;
           for (let check = Math.min(fallbackLines.length, 14); check >= 2; check--) {
@@ -1424,12 +2094,26 @@ export class ArticleReaderModal {
             }
           }
           fallbackLines.push(...contentRows.slice(overlap));
+          fallbackColors.push(...contentColors.slice(overlap));
+          fallbackCells.push(...contentCells.slice(overlap));
         }
       }
 
-      const currentAccumulatedLines = allLinesMap.size > 0
-        ? Array.from(allLinesMap.keys()).sort((a, b) => a - b).map(k => allLinesMap.get(k))
-        : [...fallbackLines];
+      let currentAccumulatedLines;
+      let currentAccumulatedColors;
+      let currentAccumulatedCells;
+      if (allLinesMap.size > 0) {
+        const keys = Array.from(allLinesMap.keys()).sort((a, b) => a - b);
+        currentAccumulatedLines = keys.map((k) => allLinesMap.get(k));
+        currentAccumulatedColors = keys.map((k) => allColorsMap.get(k) || null);
+        currentAccumulatedCells = keys.map((k) => allCellsMap.get(k) || null);
+      } else {
+        currentAccumulatedLines = [...fallbackLines];
+        currentAccumulatedColors = [...fallbackColors];
+        currentAccumulatedCells = [...fallbackCells];
+      }
+      this._lastCrawledLineColors = currentAccumulatedColors;
+      this._lastCrawledLineCells = currentAccumulatedCells;
 
       const totalLinesCount = currentAccumulatedLines.length;
       onProgress?.(pageCount, totalLinesCount);
@@ -1460,7 +2144,12 @@ export class ArticleReaderModal {
 
       // Progressive update callback for streaming UI rendering
       if (onPageLines) {
-        onPageLines(currentAccumulatedLines, { pageCount, isLastPage });
+        onPageLines(currentAccumulatedLines, {
+          pageCount,
+          isLastPage,
+          lineColors: currentAccumulatedColors,
+          lineCells: currentAccumulatedCells,
+        });
       }
 
       if (isLastPage) {
@@ -1475,9 +2164,13 @@ export class ArticleReaderModal {
 
     if (allLinesMap.size > 0) {
       const sortedKeys = Array.from(allLinesMap.keys()).sort((a, b) => a - b);
+      this._lastCrawledLineColors = sortedKeys.map((k) => allColorsMap.get(k) || null);
+      this._lastCrawledLineCells = sortedKeys.map((k) => allCellsMap.get(k) || null);
       return sortedKeys.map((k) => allLinesMap.get(k));
     }
 
+    this._lastCrawledLineColors = [...fallbackColors];
+    this._lastCrawledLineCells = [...fallbackCells];
     return fallbackLines;
   }
 
@@ -1494,6 +2187,8 @@ export class ArticleReaderModal {
     }
     const summaryBtn = document.getElementById('reader-summary-btn');
     if (summaryBtn) summaryBtn.classList.remove('loading');
+    const mSummaryBtn = document.getElementById('reader-m-summary-btn');
+    if (mSummaryBtn) mSummaryBtn.classList.remove('loading');
 
     this.currentArticle = null;
     this.revealedPushes = new Set();
@@ -1552,6 +2247,24 @@ export class ArticleReaderModal {
     if (countAuthor) countAuthor.textContent = '0';
   }
 
+  syncModeLabels() {
+    const appMode = Boolean(this.isAppMode?.());
+    const closeBtn = document.getElementById('reader-close-btn');
+    if (closeBtn) {
+      if (appMode) {
+        closeBtn.textContent = this.isSnapshotMode ? '✕ 關閉' : (this.isMail ? '← 回信箱' : '← 返回');
+        closeBtn.title = this.isSnapshotMode ? '關閉 (ESC)' : '返回 (ESC)';
+      } else {
+        closeBtn.textContent = '✕ 關閉好讀版';
+        closeBtn.title = '關閉好讀版 (ESC)';
+      }
+    }
+    const mobileDock = document.getElementById('reader-mobile-dock');
+    if (mobileDock) {
+      mobileDock.setAttribute?.('aria-label', appMode ? '文章操作列' : '好讀版操作列');
+    }
+  }
+
   openSnapshot(savedItem) {
     if (!savedItem || !Array.isArray(savedItem.snapshotLines) || savedItem.snapshotLines.length === 0) {
       this.onShowToast?.('此收藏項目沒有本機離線快照');
@@ -1600,6 +2313,22 @@ export class ArticleReaderModal {
     }
     jumpBtn?.classList.toggle('hidden', !(savedItem.aid && savedItem.board));
     document.getElementById('reader-live-chat-btn')?.classList.add('hidden');
+    document.getElementById('reader-m-live-chat-btn')?.classList.add('hidden');
+    document.getElementById('reader-m-push-write-btn')?.classList.add('hidden');
+    document.getElementById('reader-m-reply-btn')?.classList.add('hidden');
+    document.getElementById('reader-m-reply-article-btn')?.classList.add('hidden');
+    document.getElementById('reader-terminal-btn')?.classList.add('hidden');
+    document.getElementById('reader-m-terminal-btn')?.classList.add('hidden');
+    document.getElementById('reader-summary-btn')?.classList.remove('site-cap-hidden');
+    document.getElementById('reader-m-summary-btn')?.classList.remove('site-cap-hidden');
+    this.isMail = false;
+    const prevBtn = document.getElementById('reader-m-prev-btn');
+    const nextBtn = document.getElementById('reader-m-next-btn');
+    if (prevBtn) prevBtn.disabled = true;
+    if (nextBtn) nextBtn.disabled = true;
+    const mBackBtn = document.getElementById('reader-m-back-btn');
+    if (mBackBtn) mBackBtn.textContent = '✕ 關閉';
+    this.syncModeLabels();
 
     this.renderArticle(article, { isStreaming: false, isLastPage: true });
     return true;
@@ -1609,10 +2338,55 @@ export class ArticleReaderModal {
     if (!tab || !tab.buf) return;
 
     const autoSummary = Boolean(options && typeof options === 'object' && options.autoSummary === true);
+    const openedFromList = Boolean(options && typeof options === 'object' && options.openedFromList === true);
+    const screenLines = this.getScreenLines(tab.buf);
+    const isArticle = this.isArticleScreen(screenLines);
+    const bbsState = tab.view?.getBbsState?.() || '';
+    if (!isArticle && this.isNonArticleListOrMenuScreen(screenLines, bbsState)) {
+      this.isOpen = false;
+      this.modalEl?.classList?.add('hidden');
+      this.onShowToast?.('⚠️ 目前終端機位於列表畫面，已返回列表');
+      this.onClose?.({ returnToList: false, switchToTerminal: false, tab, openedFromList });
+      return;
+    }
+
+    const crawlGen = (this._crawlGen = (this._crawlGen || 0) + 1);
+    this.activeTab = tab;
+    this.openedFromList = openedFromList;
+    this.isNavigatingArticle = false;
     this.modalEl.classList.remove('hidden');
     this.isOpen = true;
     this.applyFontSize();
     this.clearPushSection();
+
+    const isMail = Boolean(options && typeof options === 'object' && options.isMail === true) || this.isMailScreen(screenLines);
+    this.isMail = isMail;
+    tab._lastReaderIsMail = isMail;
+
+    document.getElementById('reader-m-reply-btn')?.classList.toggle('hidden', !(isMail && tab.isConnected));
+    document.getElementById('reader-m-reply-article-btn')?.classList.toggle('hidden', !(!isMail && tab.isConnected));
+    document.getElementById('reader-m-live-chat-btn')?.classList.toggle('hidden', isMail);
+    document.getElementById('reader-m-push-write-btn')?.classList.toggle('hidden', isMail);
+    document.getElementById('reader-terminal-btn')?.classList.remove('hidden');
+    document.getElementById('reader-m-terminal-btn')?.classList.remove('hidden');
+    const aiSupported = this.isAiSummarySupported ? Boolean(this.isAiSummarySupported()) : true;
+    document.getElementById('reader-summary-btn')?.classList.toggle('site-cap-hidden', !aiSupported);
+    document.getElementById('reader-m-summary-btn')?.classList.toggle('site-cap-hidden', !aiSupported);
+    const prevBtn = document.getElementById('reader-m-prev-btn');
+    const nextBtn = document.getElementById('reader-m-next-btn');
+    if (prevBtn) {
+      prevBtn.disabled = !tab.isConnected;
+      prevBtn.textContent = isMail ? '‹ 上一封' : '‹ 上一篇';
+    }
+    if (nextBtn) {
+      nextBtn.disabled = !tab.isConnected;
+      nextBtn.textContent = isMail ? '下一封 ›' : '下一篇 ›';
+    }
+    const mBackBtn = document.getElementById('reader-m-back-btn');
+    if (mBackBtn) {
+      mBackBtn.textContent = openedFromList ? (isMail ? '← 回信箱' : '← 返回列表') : '✕ 關閉';
+    }
+    this.syncModeLabels();
 
     if (autoSummary) {
       this._pendingAutoSummary = true;
@@ -1627,9 +2401,6 @@ export class ArticleReaderModal {
     const scrollContainer = document.getElementById('reader-scroll-container');
     if (scrollContainer) scrollContainer.scrollTop = 0;
 
-    const screenLines = this.getScreenLines(tab.buf);
-    const isArticle = this.isArticleScreen(screenLines);
-
     if (isArticle && tab.isConnected) {
       this.isCrawling = true;
       // Check if current screen already contains article header (fast preview)
@@ -1637,7 +2408,10 @@ export class ArticleReaderModal {
         /^\s*(?:作者(?:\s*[:：]\s*|\s+)|標題(?:\s*[:：]\s*|\s+)|看板(?:\s*[:：]\s*|\s+))/.test(l) || boardFromHeaderLine(l) !== null
       );
       if (hasImmediateHeader) {
-        const initialArticle = ArticleParser.parseLines(screenLines);
+        const initialArticle = ArticleParser.parseLines(screenLines, {
+          lineColors: this.getScreenLineColors(tab.buf),
+          lineCells: this.getScreenLineCells(tab.buf),
+        });
         this.renderArticle(initialArticle, { isStreaming: true, pageCount: 1, isLastPage: false });
       } else {
         if (titleEl) titleEl.textContent = '📖 正在載入文章...';
@@ -1649,36 +2423,51 @@ export class ArticleReaderModal {
       let fullLines;
       try {
         fullLines = await this.crawlFullArticle(tab, null, (currentLines, status) => {
-          if (this.isOpen === false) return;
-          const article = ArticleParser.parseLines(currentLines);
+          if (this.isOpen === false || this._crawlGen !== crawlGen) return;
+          const article = ArticleParser.parseLines(currentLines, {
+            lineColors: status.lineColors || null,
+            lineCells: status.lineCells || null,
+          });
           this.renderArticle(article, {
             isStreaming: !status.isLastPage,
             pageCount: status.pageCount,
             isLastPage: status.isLastPage,
           });
+        }, {
+          shouldContinue: () => this.isOpen !== false && this._crawlGen === crawlGen,
         });
       } catch (error) {
+        if (this._crawlGen !== crawlGen) return;
         this.isCrawling = false;
         this._pendingAutoSummary = false;
         if (autoSummary) this.hideSummary();
         this.onShowToast?.(`文章讀取已停止：${error.message || error}`);
-        this.renderArticle(ArticleParser.parseLines(this.getScreenLines(tab.buf)));
+        this.renderArticle(ArticleParser.parseLines(this.getScreenLines(tab.buf), {
+          lineColors: this.getScreenLineColors(tab.buf),
+          lineCells: this.getScreenLineCells(tab.buf),
+        }));
         return;
       } finally {
-        this.isCrawling = false;
+        if (this._crawlGen === crawlGen) this.isCrawling = false;
       }
 
-      if (this.isOpen === false) return;
-      const article = ArticleParser.parseLines(fullLines);
+      if (this.isOpen === false || this._crawlGen !== crawlGen) return;
+      const article = ArticleParser.parseLines(fullLines, {
+        lineColors: this._lastCrawledLineColors || null,
+        lineCells: this._lastCrawledLineCells || null,
+      });
       this.renderArticle(article, { isStreaming: false, isLastPage: true });
-      if (this._pendingAutoSummary && this.isOpen) {
+      if (this._pendingAutoSummary && this.isOpen && this._crawlGen === crawlGen) {
         this._pendingAutoSummary = false;
         void this.loadSummary(false);
       }
     } else {
-      const article = ArticleParser.parseLines(screenLines);
+      const article = ArticleParser.parseLines(screenLines, {
+        lineColors: this.getScreenLineColors(tab.buf),
+        lineCells: this.getScreenLineCells(tab.buf),
+      });
       this.renderArticle(article);
-      if (this._pendingAutoSummary && this.isOpen) {
+      if (this._pendingAutoSummary && this.isOpen && this._crawlGen === crawlGen) {
         this._pendingAutoSummary = false;
         void this.loadSummary(false);
       }
@@ -1762,7 +2551,9 @@ export class ArticleReaderModal {
     // Render Body Blocks (only when body actually changes to preserve scroll & image stability)
     const contentEl = document.getElementById('reader-article-content');
     if (contentEl) {
-      const bodyKey = (article.bodyBlocks || []).map((b) => b.text || '').join('\n');
+      const bodyKey = (article.bodyBlocks || [])
+        .map((b) => `${b.text || ''}#${b.ansiSpans ? b.ansiSpans.length : 0}`)
+        .join('\n');
       if (this._renderedBodyKey !== bodyKey) {
         this._renderedBodyKey = bodyKey;
         contentEl.innerHTML = '';
@@ -1848,65 +2639,150 @@ export class ArticleReaderModal {
     }
   }
 
+  appendMediaCards(block, targetContainer) {
+    if (!block || !targetContainer) return;
+    if (block.images && block.images.length > 0) {
+      block.images.forEach((imgObj) => {
+        let imageUrl;
+        try {
+          const parsed = new URL(imgObj.url);
+          if (!['https:', 'http:'].includes(parsed.protocol)) return;
+          imageUrl = parsed.href;
+        } catch { return; }
+        const imgContainer = document.createElement('div');
+        imgContainer.className = 'reader-image-card';
+
+        const img = document.createElement('img');
+        img.className = 'reader-inline-image';
+        img.referrerPolicy = 'no-referrer';
+        img.src = imageUrl;
+        img.alt = imgObj.raw;
+        img.loading = 'lazy';
+        img.title = '點擊檢視放大原圖';
+
+        img.onerror = () => {
+          if (!img.dataset.proxyTried) {
+            img.dataset.proxyTried = 'true';
+            img.src = getProxiedImageUrl(imageUrl);
+          } else {
+            img.classList.add('reader-img-broken');
+            img.title = '圖片載入失敗，點擊下方連結開啟原圖';
+          }
+        };
+
+        img.onclick = () => this.openLightbox(img.src || imageUrl);
+
+        const imgCap = document.createElement('div');
+        imgCap.className = 'reader-img-caption';
+        const link = document.createElement('a');
+        link.href = imageUrl;
+        link.target = '_blank';
+        link.rel = 'noreferrer noopener';
+        link.textContent = imgObj.raw;
+        imgCap.append('🔗 ', link);
+
+        imgContainer.appendChild(img);
+        imgContainer.appendChild(imgCap);
+        targetContainer.appendChild(imgContainer);
+      });
+    }
+
+    if (block.youtubes && block.youtubes.length > 0) {
+      block.youtubes.forEach((yt) => {
+        targetContainer.appendChild(this.createYoutubeCard(yt));
+      });
+    }
+  }
+
   renderBodyBlocks(blocks, targetContainer) {
     if (!blocks || !targetContainer) return;
-    blocks.forEach((block) => {
-      const p = document.createElement('div');
-      p.className = 'reader-line';
-
-      p.innerHTML = this.formatLineHtml(block.text, block.repairedCont, block.previousRepair);
-      targetContainer.appendChild(p);
-
-      if (block.images && block.images.length > 0) {
-        block.images.forEach((imgObj) => {
-          let imageUrl;
-          try {
-            const parsed = new URL(imgObj.url);
-            if (!['https:', 'http:'].includes(parsed.protocol)) return;
-            imageUrl = parsed.href;
-          } catch { return; }
-          const imgContainer = document.createElement('div');
-          imgContainer.className = 'reader-image-card';
-
-          const img = document.createElement('img');
-          img.className = 'reader-inline-image';
-          img.referrerPolicy = 'no-referrer';
-          img.src = imageUrl;
-          img.alt = imgObj.raw;
-          img.loading = 'lazy';
-          img.title = '點擊檢視放大原圖';
-
-          img.onerror = () => {
-            if (!img.dataset.proxyTried) {
-              img.dataset.proxyTried = 'true';
-              img.src = getProxiedImageUrl(imageUrl);
-            } else {
-              img.classList.add('reader-img-broken');
-              img.title = '圖片載入失敗，點擊下方連結開啟原圖';
-            }
-          };
-
-          img.onclick = () => this.openLightbox(img.src || imageUrl);
-
-          const imgCap = document.createElement('div');
-          imgCap.className = 'reader-img-caption';
-          const link = document.createElement('a');
-          link.href = imageUrl;
-          link.target = '_blank';
-          link.rel = 'noreferrer noopener';
-          link.textContent = imgObj.raw;
-          imgCap.append('🔗 ', link);
-
-          imgContainer.appendChild(img);
-          imgContainer.appendChild(imgCap);
-          targetContainer.appendChild(imgContainer);
-        });
+    const runs = groupBodyBlocksIntoRuns(blocks);
+    runs.forEach((run) => {
+      if (run.kind === 'line') {
+        const block = run.block;
+        const p = document.createElement('div');
+        p.className = 'reader-line';
+        p.innerHTML = this.formatLineHtml(block.text, block.repairedCont, block.previousRepair, block.ansiSpans);
+        targetContainer.appendChild(p);
+        this.appendMediaCards(block, targetContainer);
+        return;
       }
 
-      if (block.youtubes && block.youtubes.length > 0) {
-        block.youtubes.forEach((yt) => {
-          targetContainer.appendChild(this.createYoutubeCard(yt));
-        });
+      const wrap = document.createElement('div');
+      wrap.className = 'reader-ansi-block-wrap';
+      if (wrap.style?.setProperty) {
+        wrap.style.setProperty('--ansi-cols', String(run.maxCols));
+      } else if (wrap.style) {
+        wrap.style['--ansi-cols'] = String(run.maxCols);
+      }
+
+      const header = document.createElement('div');
+      header.className = 'reader-ansi-block-header';
+
+      const badge = document.createElement('span');
+      badge.className = 'reader-ansi-block-badge';
+      badge.textContent = run.label;
+
+      const toggleZoom = (e) => {
+        e?.stopPropagation?.();
+        const isZoomed = wrap.classList.toggle('is-zoomed');
+        zoomBtn.setAttribute?.('aria-pressed', isZoomed ? 'true' : 'false');
+        zoomBtn.textContent = isZoomed ? '⊡ 符合寬度' : '🔍 放大';
+      };
+
+      const zoomBtn = document.createElement('button');
+      zoomBtn.type = 'button';
+      zoomBtn.className = 'reader-ansi-zoom-btn';
+      zoomBtn.textContent = '🔍 放大';
+      zoomBtn.setAttribute?.('aria-pressed', 'false');
+      zoomBtn.addEventListener('click', toggleZoom);
+
+      header.appendChild(badge);
+      header.appendChild(zoomBtn);
+
+      const scrollEl = document.createElement('div');
+      scrollEl.className = 'reader-ansi-block-scroll';
+
+      const targetCols = this.activeTab?.buf?.cols || 80;
+      const cellRows = run.blocks.map((b) => b.cellRow || buildCellRowFromBlock(b, targetCols));
+      const rendered = this.activeTab?.view?.renderCellRowsToDataUrl?.(cellRows, {
+        cols: targetCols,
+        logicalWidth: 640,
+      }) || null;
+
+      if (rendered?.dataUrl) {
+        scrollEl.classList.add('has-canvas-img');
+        const img = document.createElement('img');
+        img.className = 'reader-ansi-canvas-img';
+        img.src = rendered.dataUrl;
+        img.alt = run.label;
+        img.addEventListener('click', toggleZoom);
+        scrollEl.appendChild(img);
+      } else {
+        const innerEl = document.createElement('div');
+        innerEl.className = 'reader-ansi-block';
+
+        for (const block of run.blocks) {
+          const lineEl = document.createElement('div');
+          lineEl.className = 'reader-ansi-line';
+          lineEl.innerHTML = this.formatLineHtml(
+            block.text,
+            block.repairedCont,
+            block.previousRepair,
+            block.ansiSpans,
+            { preserveBgPadding: true },
+          );
+          innerEl.appendChild(lineEl);
+        }
+
+        scrollEl.appendChild(innerEl);
+      }
+      wrap.appendChild(header);
+      wrap.appendChild(scrollEl);
+      targetContainer.appendChild(wrap);
+
+      for (const block of run.blocks) {
+        this.appendMediaCards(block, targetContainer);
       }
     });
   }
@@ -1915,7 +2791,7 @@ export class ArticleReaderModal {
     const card = document.createElement('div');
     card.className = 'reader-yt-card';
     card.innerHTML = `
-      <div class="yt-thumb-wrapper" title="點擊在好讀模式中直接播放影片">
+      <div class="yt-thumb-wrapper" title="點擊直接播放影片">
         <img class="yt-thumb" src="${yt.thumbnailUrl}" alt="YouTube Preview" loading="lazy" referrerpolicy="no-referrer" />
         <div class="yt-play-btn">▶</div>
       </div>
@@ -2106,6 +2982,69 @@ export class ArticleReaderModal {
     ]);
   }
 
+  createPushInlineImage(imageUrl, rawLabel = '推文圖片') {
+    const img = document.createElement('img');
+    img.className = 'push-inline-img';
+    img.referrerPolicy = 'no-referrer';
+    if (img.dataset) img.dataset.previewUrl = imageUrl;
+    img.src = imageUrl;
+    img.alt = String(rawLabel || '推文圖片');
+    img.loading = 'lazy';
+    img.title = '滑鼠移過放大預覽 · 點擊全螢幕檢視';
+    img.onerror = () => {
+      if (!img.dataset.proxyTried) {
+        img.dataset.proxyTried = 'true';
+        img.src = getProxiedImageUrl(imageUrl);
+      } else {
+        img.classList.add('push-img-broken');
+        img.title = '圖片載入失敗';
+      }
+    };
+    img.addEventListener('click', () => this.openLightbox(img.src || imageUrl));
+    return img;
+  }
+
+  handleReaderImageLinkClick(linkEl, e) {
+    if (!linkEl) return null;
+    const rawUrl = linkEl.dataset?.imgUrl || linkEl.getAttribute?.('href') || linkEl.href || '';
+    const normalized = normalizeImageUrl(rawUrl);
+    let imageUrl;
+    try {
+      const parsed = new URL(normalized);
+      if (!['http:', 'https:'].includes(parsed.protocol)) return null;
+      imageUrl = parsed.href;
+    } catch {
+      return null;
+    }
+
+    e?.preventDefault?.();
+    e?.stopPropagation?.();
+    this.hidePushHoverPreviewImmediate();
+
+    const row = linkEl.closest?.('.push-item');
+    if (row) {
+      const mediaTarget = row.querySelector?.('.push-masked-body') || row;
+      const existingList = Array.from(mediaTarget.querySelectorAll?.('.push-inline-img') || []);
+      const existing = existingList.find(
+        (el) => el.dataset?.previewUrl === imageUrl || el.src === imageUrl,
+      );
+      if (existing) {
+        if (existing.classList?.contains?.('hidden')) {
+          existing.classList.remove('hidden');
+          return 'shown';
+        }
+        this.openLightbox(existing.src || imageUrl);
+        return 'lightbox';
+      }
+      mediaTarget.appendChild(this.createPushInlineImage(imageUrl, linkEl.textContent || rawUrl));
+      this.updateGalleryButton?.();
+      return 'inserted';
+    }
+
+    this.openLightbox(imageUrl);
+    return 'lightbox';
+  }
+
   buildPushRowElement(p, meta) {
     const {
       mode,
@@ -2236,25 +3175,7 @@ export class ArticleReaderModal {
           } catch { continue; }
           if (seenUrls.has(imageUrl)) continue;
           seenUrls.add(imageUrl);
-          const img = document.createElement('img');
-          img.className = 'push-inline-img';
-          img.referrerPolicy = 'no-referrer';
-          if (img.dataset) img.dataset.previewUrl = imageUrl;
-          img.src = imageUrl;
-          img.alt = String(imgObj.raw || '推文圖片');
-          img.loading = 'lazy';
-          img.title = '滑鼠移過放大預覽 · 點擊全螢幕檢視';
-          img.onerror = () => {
-            if (!img.dataset.proxyTried) {
-              img.dataset.proxyTried = 'true';
-              img.src = getProxiedImageUrl(imageUrl);
-            } else {
-              img.classList.add('push-img-broken');
-              img.title = '圖片載入失敗';
-            }
-          };
-          img.addEventListener('click', () => this.openLightbox(img.src || imageUrl));
-          mediaTarget.appendChild(img);
+          mediaTarget.appendChild(this.createPushInlineImage(imageUrl, imgObj.raw));
         }
         for (const yt of (sub.repairedCont && !forwardRepair ? [] : sub.youtubes) || []) {
           const ytKey = yt.videoId || yt.url;
@@ -2424,12 +3345,34 @@ export class ArticleReaderModal {
     }
   }
 
-  formatLineHtml(str, repairedCont = null, prevRepairedCont = null) {
-    if (!str) return '&nbsp;';
+  formatLineHtml(str, repairedCont = null, prevRepairedCont = null, ansiSpans = null, options = {}) {
+    const preserveBgPadding = Boolean(options?.preserveBgPadding);
+    if (!str && !(preserveBgPadding && Array.isArray(ansiSpans) && ansiSpans.some((s) => s?.bg >= 1))) {
+      return '&nbsp;';
+    }
+    let text = String(str ?? '');
+    let colorSpans = Array.isArray(ansiSpans) && ansiSpans.length > 0 ? ansiSpans : null;
+    if (/(?:\x1b|\*|\^\[)\[[0-9;]*m/.test(text)) {
+      const parsed = parseLiteralAnsiLine(text);
+      text = parsed.plainText;
+      if (parsed.spans.length > 0) colorSpans = parsed.spans;
+      if (!text && !(preserveBgPadding && colorSpans?.some((s) => s?.bg >= 1))) return '&nbsp;';
+    }
+    if (preserveBgPadding && colorSpans) {
+      let maxBgEnd = 0;
+      for (const cs of colorSpans) {
+        if (cs && cs.bg >= 1 && cs.end > maxBgEnd) maxBgEnd = cs.end;
+      }
+      const targetLen = Math.min(80, maxBgEnd);
+      if (targetLen > text.length) {
+        text = text.padEnd(targetLen, ' ');
+      }
+    }
+    if (!text) return '&nbsp;';
     const spans = [];
-    const urlRegex = /(https?:\/\/[^\s\x00-\x1f<>"'()]+|(?:www\.|reurl\.cc\/|tinyurl\.com\/|bit\.ly\/|ptt\.cc\/)[^\s\x00-\x1f<>"'()]+)/gi;
+    const urlRegex = /(https?:\/\/[^\s\x00-\x1f<>"'()]+|(?:www\.|reurl\.cc\/|tinyurl\.com\/|bit\.ly\/|ptt\.cc\/|imgur\.com\/|i\.imgur\.com\/)[^\s\x00-\x1f<>"'()]+)/gi;
     let match;
-    while ((match = urlRegex.exec(str))) {
+    while ((match = urlRegex.exec(text))) {
       let target = match[0];
       if (repairedCont && repairedCont.urlStartCol === match.index && repairedCont.urlPart1 === target) target = repairedCont.repairedUrl;
       if (!/^(?:https?):\/\//i.test(target)) target = 'https://' + target;
@@ -2437,13 +3380,13 @@ export class ArticleReaderModal {
     }
     if (prevRepairedCont) {
       const { contStartCol: start, contToken: token, repairedUrl: target } = prevRepairedCont;
-      if (str.slice(start, start + token.length) === token && !spans.some(span => span.start < start + token.length && span.end > start)) {
+      if (text.slice(start, start + token.length) === token && !spans.some(span => span.start < start + token.length && span.end > start)) {
         spans.push({ start, end: start + token.length, target });
       }
     }
     // Extract AIDs (PTT Article IDs)
     const aidBoard = this.currentArticle && Object.hasOwn(this.currentArticle, 'aidBoard') ? this.currentArticle.aidBoard : this.currentArticle?.board;
-    const aids = extractAidsFromLine(str, aidBoard);
+    const aids = extractAidsFromLine(text, aidBoard);
     for (const aid of aids) {
       const start = aid.startCol;
       const end = aid.endCol + 1;
@@ -2461,7 +3404,7 @@ export class ArticleReaderModal {
     }
     // Highlight floor references (e.g. >>12) outside URLs and AIDs
     const floorRefRegex = />>(\d{1,5})\b/g;
-    while ((match = floorRefRegex.exec(str))) {
+    while ((match = floorRefRegex.exec(text))) {
       const start = match.index;
       const end = start + match[0].length;
       if (!spans.some(s => (start < s.end && end > s.start))) {
@@ -2469,20 +3412,43 @@ export class ArticleReaderModal {
       }
     }
     const formatPlainChunk = (chunk) => this.escapeHtml(chunk).replace(/\n/g, '<br>');
+    const formatPlainRange = (rangeStart, rangeEnd) => {
+      if (rangeEnd <= rangeStart) return '';
+      if (!colorSpans) return formatPlainChunk(text.slice(rangeStart, rangeEnd));
+      let out = '';
+      let pos = rangeStart;
+      for (const cs of colorSpans) {
+        if (cs.end <= pos || cs.start >= rangeEnd) continue;
+        const s = Math.max(cs.start, pos);
+        const e = Math.min(cs.end, rangeEnd);
+        if (s > pos) out += formatPlainChunk(text.slice(pos, s));
+        const classes = [];
+        if (typeof cs.fg === 'number' && cs.fg >= 0 && cs.fg <= 15 && cs.fg !== 7) classes.push(`ansi-fg-${cs.fg}`);
+        if (typeof cs.bg === 'number' && cs.bg >= 1 && cs.bg <= 7) classes.push(`ansi-bg-${cs.bg}`);
+        const escaped = formatPlainChunk(text.slice(s, e));
+        out += classes.length > 0 ? `<span class="${classes.join(' ')}">${escaped}</span>` : escaped;
+        pos = e;
+      }
+      if (pos < rangeEnd) out += formatPlainChunk(text.slice(pos, rangeEnd));
+      return out;
+    };
     let end = 0, html = '';
     for (const span of spans.sort((a, b) => a.start - b.start)) {
-      html += formatPlainChunk(str.slice(end, span.start));
+      html += formatPlainRange(end, span.start);
       if (span.isAid) {
         const title = `文章代碼 ${span.aid}${span.board ? ` (${span.board})` : ''} • 開啟 PTT 網頁版`;
-        html += `<a href="${this.escapeHtml(span.target)}" data-aid="${this.escapeHtml(span.aid)}" data-board="${this.escapeHtml(span.board || '')}" class="reader-link reader-aid-link" target="_blank" rel="noreferrer" title="${this.escapeHtml(title)}">${this.escapeHtml(str.slice(span.start, span.end))}</a>`;
+        html += `<a href="${this.escapeHtml(span.target)}" data-aid="${this.escapeHtml(span.aid)}" data-board="${this.escapeHtml(span.board || '')}" class="reader-link reader-aid-link" target="_blank" rel="noreferrer" title="${this.escapeHtml(title)}">${this.escapeHtml(text.slice(span.start, span.end))}</a>`;
       } else if (span.isFloorRef) {
-        html += `<span class="push-floor-ref" data-floor="${this.escapeHtml(span.floor)}">${this.escapeHtml(str.slice(span.start, span.end))}</span>`;
+        html += `<span class="push-floor-ref" data-floor="${this.escapeHtml(span.floor)}">${this.escapeHtml(text.slice(span.start, span.end))}</span>`;
+      } else if (isImageUrl(span.target)) {
+        const normalizedImgUrl = normalizeImageUrl(span.target);
+        html += `<a href="${this.escapeHtml(span.target)}" target="_blank" class="reader-link reader-img-link" data-img-url="${this.escapeHtml(normalizedImgUrl)}" rel="noreferrer">${this.escapeHtml(text.slice(span.start, span.end))}</a>`;
       } else {
-        html += `<a href="${this.escapeHtml(span.target)}" target="_blank" class="reader-link" rel="noreferrer">${this.escapeHtml(str.slice(span.start, span.end))}</a>`;
+        html += `<a href="${this.escapeHtml(span.target)}" target="_blank" class="reader-link" rel="noreferrer">${this.escapeHtml(text.slice(span.start, span.end))}</a>`;
       }
       end = span.end;
     }
-    return html + formatPlainChunk(str.slice(end));
+    return html + formatPlainRange(end, text.length);
   }
 
   getArticleIdentity(article) {
@@ -2510,6 +3476,8 @@ export class ArticleReaderModal {
     if (card) card.classList.add('hidden');
     const summaryBtn = document.getElementById('reader-summary-btn');
     if (summaryBtn) summaryBtn.classList.remove('loading');
+    const mSummaryBtn = document.getElementById('reader-m-summary-btn');
+    if (mSummaryBtn) mSummaryBtn.classList.remove('loading');
     const refreshBtn = document.getElementById('summary-refresh-btn');
     if (refreshBtn) refreshBtn.disabled = false;
   }
@@ -2519,11 +3487,13 @@ export class ArticleReaderModal {
     const body = document.getElementById('summary-card-body');
     const badge = document.getElementById('summary-badge');
     const summaryBtn = document.getElementById('reader-summary-btn');
+    const mSummaryBtn = document.getElementById('reader-m-summary-btn');
     const refreshBtn = document.getElementById('summary-refresh-btn');
 
     if (card) card.classList.remove('hidden');
     if (badge) badge.classList.add('hidden');
     if (summaryBtn) summaryBtn.classList.add('loading');
+    if (mSummaryBtn) mSummaryBtn.classList.add('loading');
     if (refreshBtn) refreshBtn.disabled = true;
     if (body) {
       body.innerHTML = `
@@ -2543,11 +3513,13 @@ export class ArticleReaderModal {
     const body = document.getElementById('summary-card-body');
     const badge = document.getElementById('summary-badge');
     const summaryBtn = document.getElementById('reader-summary-btn');
+    const mSummaryBtn = document.getElementById('reader-m-summary-btn');
     const refreshBtn = document.getElementById('summary-refresh-btn');
 
     if (card) card.classList.remove('hidden');
     if (badge) badge.classList.add('hidden');
     if (summaryBtn) summaryBtn.classList.add('loading');
+    if (mSummaryBtn) mSummaryBtn.classList.add('loading');
     if (refreshBtn) refreshBtn.disabled = true;
 
     if (body) {
@@ -2576,6 +3548,7 @@ export class ArticleReaderModal {
       if (!this.isOpen || this.summaryRequestToken !== requestToken) return;
       if (this.currentArticle && this.getArticleIdentity(this.currentArticle) !== requestedIdentity) return;
       if (summaryBtn) summaryBtn.classList.remove('loading');
+      if (mSummaryBtn) mSummaryBtn.classList.remove('loading');
       if (refreshBtn) refreshBtn.disabled = false;
 
       if (!res || !res.success || !res.data) {
@@ -2607,7 +3580,9 @@ export class ArticleReaderModal {
           }
         } else if (res.verified === false || res.data?.source === 'client_fallback' || res.source === 'client_fallback') {
           badge.className = 'summary-badge fallback';
-          badge.textContent = `📱 好讀版即時分析 (PTT 網頁離線)`;
+          badge.textContent = this.isAppMode?.()
+            ? '📱 即時分析 (PTT 網頁離線)'
+            : '📱 好讀版即時分析 (PTT 網頁離線)';
         } else {
           badge.className = 'summary-badge fresh';
           badge.textContent = `✨ 即時分析 (共 ${pushCount} 則推文)`;
@@ -2650,6 +3625,7 @@ export class ArticleReaderModal {
       if (!this.isOpen || this.summaryRequestToken !== requestToken) return;
       if (this.currentArticle && this.getArticleIdentity(this.currentArticle) !== requestedIdentity) return;
       if (summaryBtn) summaryBtn.classList.remove('loading');
+      if (mSummaryBtn) mSummaryBtn.classList.remove('loading');
       if (refreshBtn) refreshBtn.disabled = false;
       if (body) {
         body.innerHTML = `
@@ -2664,13 +3640,142 @@ export class ArticleReaderModal {
     }
   }
 
-  close() {
+  async navigateArticle(direction) {
+    const dir = direction === 'prev' ? 'prev' : 'next';
+    if (
+      !this.isOpen ||
+      this.isSnapshotMode ||
+      this.isNavigatingArticle ||
+      !this.activeTab?.isConnected ||
+      !this.sendToTab ||
+      !this.getConnectionSession
+    ) {
+      return false;
+    }
+
+    const tab = this.activeTab;
+    const prevOpenedFromList = this.openedFromList;
+    const prevIsMail = this.isMail;
+    const prevBtn = document.getElementById('reader-m-prev-btn');
+    const nextBtn = document.getElementById('reader-m-next-btn');
+    const titleEl = document.getElementById('reader-title');
+    const unit = prevIsMail ? '封' : '篇';
+
+    this.isNavigatingArticle = true;
+    this._crawlGen = (this._crawlGen || 0) + 1;
+    const navGen = this._crawlGen;
+    this.isCrawling = false;
+    if (prevBtn) prevBtn.disabled = true;
+    if (nextBtn) nextBtn.disabled = true;
+    if (titleEl) titleEl.textContent = `📖 正在切換至${dir === 'prev' ? `上一${unit}` : `下一${unit}`}...`;
+
+    try {
+      const session = await this.getConnectionSession(tab.id);
+      const send = (data) => this.sendToTab(tab.id, data, session);
+      const isListState = () => ['article-list', 'mail-list'].includes(tab.view?.getBbsState?.());
+
+      // 1. Return to board article list or mail inbox (retry once if still inside article/mail)
+      if (!isListState()) {
+        const waitBack = this.waitForBufferUpdate(tab, 500);
+        await send('\x1b[D');
+        await waitBack;
+      }
+      if (!this.isOpen || this._crawlGen !== navGen) return false;
+      if (!isListState()) {
+        const waitBack2 = this.waitForBufferUpdate(tab, 500);
+        await send('\x1b[D');
+        await waitBack2;
+      }
+      if (!this.isOpen || this._crawlGen !== navGen) return false;
+      if (!isListState()) {
+        this.onShowToast?.(prevIsMail ? '無法返回信件列表，請切回終端機確認' : '無法返回文章列表，請切回終端機確認');
+        return false;
+      }
+
+      // 2. Move up/down, skipping deleted articles (up to 4 attempts)
+      const moveSeq = dir === 'prev' ? '\x1bOA' : '\x1bOB';
+      const deletedRe = /(?:本文已被刪除|\(已被[^)]*刪除\)|-\s*$)/;
+      let moved = false;
+
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const prevRow = tab.buf.cur_y;
+        const prevHash = this.getScreenLines(tab.buf).join('\n');
+        const waitMove = this.waitForBufferUpdate(tab, 450);
+        await send(moveSeq);
+        await waitMove;
+        if (!this.isOpen || this._crawlGen !== navGen) return false;
+
+        const newRow = tab.buf.cur_y;
+        const newHash = this.getScreenLines(tab.buf).join('\n');
+        if (newRow === prevRow && newHash === prevHash) {
+          if (!moved) {
+            const waitReenter = this.waitForBufferUpdate(tab, 600);
+            await send('\r');
+            await waitReenter;
+            this.onShowToast?.(dir === 'prev' ? `已經是第一${unit}了` : `已經是最後一${unit}了`);
+            this.isNavigatingArticle = false;
+            if (this.isArticleScreen(this.getScreenLines(tab.buf))) {
+              await this.open(tab, { openedFromList: prevOpenedFromList, isMail: prevIsMail });
+            }
+            return false;
+          }
+          break;
+        }
+        moved = true;
+        const rowText = tab.view?.getRowText?.(newRow) || this.getScreenLines(tab.buf)[newRow] || '';
+        if (!deletedRe.test(rowText)) break;
+      }
+
+      // 3. Enter target article/mail
+      const waitEnter = this.waitForBufferUpdate(tab, 600);
+      await send('\r');
+      await waitEnter;
+      if (!this.isOpen || this._crawlGen !== navGen) return false;
+
+      if (this.isArticleScreen(this.getScreenLines(tab.buf))) {
+        this.isNavigatingArticle = false;
+        await this.open(tab, { openedFromList: prevOpenedFromList, isMail: prevIsMail });
+        return true;
+      }
+
+      this.isNavigatingArticle = false;
+      this.onShowToast?.(this.isAppMode?.() ? '無法開啟此項目' : '此項目無法以好讀版開啟');
+      this.close({ returnToList: false });
+      return false;
+    } catch (err) {
+      this.onShowToast?.(`切換文章失敗：${err?.message || err}`);
+      return false;
+    } finally {
+      this.isNavigatingArticle = false;
+      if (prevBtn) prevBtn.disabled = !this.activeTab?.isConnected || this.isSnapshotMode;
+      if (nextBtn) nextBtn.disabled = !this.activeTab?.isConnected || this.isSnapshotMode;
+    }
+  }
+
+  close(options = {}) {
+    const tab = this.activeTab;
+    const openedFromList = this.openedFromList;
+    const wasSnapshot = this.isSnapshotMode;
+    const returnToList = typeof options?.returnToList === 'boolean' ? options.returnToList : false;
+
+    this._crawlGen = (this._crawlGen || 0) + 1;
     this.hidePushHoverPreviewImmediate();
     this.modalEl.classList.add('hidden');
     this.closeLightbox();
     this.hideSummary();
     this.clearPushSection();
     this.isOpen = false;
+    this.activeTab = null;
+    this.openedFromList = false;
+    this.isMail = false;
+    this.isNavigatingArticle = false;
+    document.getElementById('reader-m-reply-btn')?.classList.add('hidden');
+    this.onClose?.({
+      returnToList: returnToList && !wasSnapshot,
+      switchToTerminal: Boolean(options?.switchToTerminal),
+      tab,
+      openedFromList,
+    });
   }
 }
 

@@ -820,65 +820,96 @@ export class TermBuf {
       [sX, sY, eX, eY] = [eX, eY, sX, sY];
     }
 
+    const defaultAttr = { fg: 7, bg: 0, bright: false, underLine: false, invert: false, blink: false };
+    const attrsEqual = (a, b) => (
+      a.fg === b.fg &&
+      a.bg === b.bg &&
+      Boolean(a.bright) === Boolean(b.bright) &&
+      Boolean(a.underLine) === Boolean(b.underLine) &&
+      Boolean(a.invert) === Boolean(b.invert) &&
+      Boolean(a.blink) === Boolean(b.blink)
+    );
+    const isDefaultAttr = (a) => attrsEqual(a, defaultAttr);
+    const snapshotAttr = (cell) => ({
+      fg: cell.fg,
+      bg: cell.bg,
+      bright: Boolean(cell.bright),
+      underLine: Boolean(cell.underLine),
+      invert: Boolean(cell.invert),
+      blink: Boolean(cell.blink),
+    });
+    const pushColorCodes = (codes, fg, bg, includeFg, includeBg) => {
+      if (includeFg) {
+        if (typeof fg === 'number' && fg >= 0 && fg <= 7) codes.push(30 + fg);
+        else if (typeof fg === 'number' && fg >= 8 && fg < 256) codes.push(38, 5, fg);
+      }
+      if (includeBg) {
+        if (typeof bg === 'number' && bg >= 0 && bg <= 7) codes.push(40 + bg);
+        else if (typeof bg === 'number' && bg >= 8 && bg < 256) codes.push(48, 5, bg);
+      }
+    };
+    const buildSgrCodes = (fromAttr, toAttr) => {
+      if (attrsEqual(fromAttr, toAttr)) return [];
+      if (isDefaultAttr(toAttr)) return [0];
+
+      const needsReset = (
+        (fromAttr.bright && !toAttr.bright) ||
+        (fromAttr.underLine && !toAttr.underLine) ||
+        (fromAttr.blink && !toAttr.blink) ||
+        (fromAttr.invert && !toAttr.invert)
+      );
+      const codes = [];
+      if (needsReset) {
+        codes.push(0);
+        if (toAttr.bright) codes.push(1);
+        if (toAttr.underLine) codes.push(4);
+        if (toAttr.blink) codes.push(5);
+        if (toAttr.invert) codes.push(7);
+        pushColorCodes(codes, toAttr.fg, toAttr.bg, toAttr.fg !== 7, toAttr.bg !== 0);
+      } else {
+        if (toAttr.bright && !fromAttr.bright) codes.push(1);
+        if (toAttr.underLine && !fromAttr.underLine) codes.push(4);
+        if (toAttr.blink && !fromAttr.blink) codes.push(5);
+        if (toAttr.invert && !fromAttr.invert) codes.push(7);
+        pushColorCodes(codes, toAttr.fg, toAttr.bg, toAttr.fg !== fromAttr.fg, toAttr.bg !== fromAttr.bg);
+      }
+      return codes;
+    };
+
     const lines = [];
-    let lastAttr = { fg: -1, bg: -1, bright: false, underLine: false, invert: false, blink: false };
 
     for (let r = sY; r <= eY; r++) {
       if (r < 0 || r >= this.rows) continue;
       const colStart = (r === sY) ? Math.max(0, sX) : 0;
       const colEnd = (r === eY) ? Math.min(this.cols - 1, eX) : this.cols - 1;
       let rowText = '';
+      let lastAttr = { ...defaultAttr };
 
       for (let c = colStart; c <= colEnd; c++) {
         const cell = this.lines[r][c];
-        if (!cell) continue;
+        if (!cell || cell.isTrailByte) continue;
 
-        // Check if attributes changed
-        if (
-          cell.fg !== lastAttr.fg ||
-          cell.bg !== lastAttr.bg ||
-          cell.bright !== lastAttr.bright ||
-          cell.underLine !== lastAttr.underLine ||
-          cell.invert !== lastAttr.invert ||
-          cell.blink !== lastAttr.blink
-        ) {
-          const isDefault = cell.fg === 7 && cell.bg === 0 && !cell.bright && !cell.underLine && !cell.invert && !cell.blink;
-          if (isDefault) {
-            rowText += '\x15[m';
-          } else {
-            const codes = [];
-            if (lastAttr.bright && !cell.bright) {
-              codes.push(0);
-            }
-            if (cell.bright) codes.push(1);
-            if (cell.underLine) codes.push(4);
-            if (cell.blink) codes.push(5);
-            if (cell.invert) codes.push(7);
-            if (cell.fg !== 7 || lastAttr.fg !== cell.fg) {
-              codes.push(30 + cell.fg);
-            }
-            if (cell.bg !== 0 || lastAttr.bg !== cell.bg) {
-              codes.push(40 + cell.bg);
-            }
-            rowText += `\x15[${codes.join(';')}m`;
-          }
+        const trailCell = (cell.isLeadByte && c + 1 < this.cols && this.lines[r][c + 1]?.isTrailByte)
+          ? this.lines[r][c + 1]
+          : null;
+        const isDualColor = Boolean(trailCell && !attrsEqual(cell, trailCell));
 
-          lastAttr = {
-            fg: cell.fg,
-            bg: cell.bg,
-            bright: cell.bright,
-            underLine: cell.underLine,
-            invert: cell.invert,
-            blink: cell.blink,
-          };
-        }
-
-        if (cell.isLeadByte) {
+        if (isDualColor) {
+          const leftCodes = buildSgrCodes(lastAttr, cell);
+          const rightCodes = buildSgrCodes(cell, trailCell);
+          rowText += `\x15[${[...leftCodes, 66, ...rightCodes].join(';')}m`;
+          lastAttr = snapshotAttr(trailCell);
           rowText += cell.ch;
-        } else if (cell.isTrailByte) {
-          continue;
         } else {
-          rowText += cell.ch || ' ';
+          if (!attrsEqual(lastAttr, cell)) {
+            if (isDefaultAttr(cell)) {
+              rowText += '\x15[m';
+            } else {
+              rowText += `\x15[${buildSgrCodes(lastAttr, cell).join(';')}m`;
+            }
+            lastAttr = snapshotAttr(cell);
+          }
+          rowText += cell.isLeadByte ? cell.ch : (cell.ch || ' ');
         }
       }
       rowText += '\x15[m';

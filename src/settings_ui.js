@@ -3,6 +3,54 @@ import { safeInvoke, writeClipboardText } from './platform.js';
 import { imageUploadHistory, deleteUploadedImage } from './image_uploader.js';
 import { TOOLBAR_BUTTON_CATALOG, DEFAULT_PINNED_TOOLBAR_BUTTONS, normalizePinnedToolbarButtons } from './toolbar_layout.js';
 
+/**
+ * Keeps the row containing the active settings tab in front (.is-front-row)
+ * for stacked folder-tab layouts on portrait/narrow screens.
+ */
+export function syncSettingsTabFrontRow(root = typeof document !== 'undefined' ? document : null) {
+  if (!root?.querySelectorAll) return null;
+  const rows = Array.from(root.querySelectorAll('.settings-tab-row'));
+  if (rows.length === 0) return null;
+  const activeBtn = root.querySelector('.tab-btn.active');
+  const activeRow = activeBtn?.closest?.('.settings-tab-row') || rows[0];
+  rows.forEach((row) => {
+    row.classList?.toggle('is-front-row', row === activeRow);
+  });
+  return activeRow;
+}
+
+/**
+ * Activates a settings tab button, promotes its folder-tab row to front,
+ * switches the visible pane, and scrolls the content container back to top.
+ */
+export function activateSettingsTab(btn, root = typeof document !== 'undefined' ? document : null) {
+  if (!btn || !root) return null;
+  const scope = root.querySelectorAll ? root : document;
+  scope.querySelectorAll('.tab-btn').forEach((b) => {
+    b.classList?.remove('active');
+    b.setAttribute?.('aria-selected', 'false');
+  });
+  scope.querySelectorAll('.tab-pane').forEach((p) => {
+    p.classList?.remove('active');
+  });
+  btn.classList?.add('active');
+  btn.setAttribute?.('aria-selected', 'true');
+  syncSettingsTabFrontRow(scope);
+
+  const tabId = btn.dataset?.tab || null;
+  if (tabId) {
+    const target = root.getElementById?.(tabId)
+      || (typeof document !== 'undefined' ? document.getElementById?.(tabId) : null)
+      || scope.querySelector?.(`#${tabId}`);
+    target?.classList?.add('active');
+  }
+  const contentEl = scope.querySelector?.('.settings-content');
+  if (contentEl) {
+    contentEl.scrollTop = 0;
+  }
+  return tabId;
+}
+
 export class SettingsUI {
   constructor({
     settingsManager,
@@ -133,17 +181,12 @@ export class SettingsUI {
     });
 
     // Modal tabs switching
-    document.querySelectorAll('.tab-btn').forEach((btn) => {
+    const tabScope = settingsModal || document;
+    tabScope.querySelectorAll('.tab-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
-        document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
-        document.querySelectorAll('.tab-pane').forEach((p) => p.classList.remove('active'));
-        btn.classList.add('active');
-        const target = document.getElementById(btn.dataset.tab);
-        if (target) {
-          target.classList.add('active');
-          if (btn.dataset.tab === 'tab-user-tags') {
-            this.onUserTagsRender();
-          }
+        const tabId = activateSettingsTab(btn, tabScope);
+        if (tabId === 'tab-user-tags') {
+          this.onUserTagsRender();
         }
       });
     });
@@ -383,6 +426,7 @@ export class SettingsUI {
     this.renderBlacklistUI();
     this.renderImageHistory();
     this.onUserTagsRender();
+    syncSettingsTabFrontRow(this.elements.settingsModal || document);
     this.elements.settingsModal?.classList.remove('hidden');
 
     // Clear red badge dot on settingsBtn
@@ -402,6 +446,7 @@ export class SettingsUI {
     const {
       settingAntiIdle,
       settingAntiIdleInterval,
+      settingIosAutoReconnect,
       settingNotifyEnabled,
       settingNotifySound,
       settingSmartDbcs,
@@ -409,6 +454,9 @@ export class SettingsUI {
       settingFloatingNav,
       settingWheelScroll,
       settingMouseSideButton,
+      settingTouchSwipeDirection,
+      settingMobileAutoReader,
+      settingMobileAppMode,
       settingAutoCopy,
       settingTheme,
       settingCursorStyle,
@@ -433,6 +481,7 @@ export class SettingsUI {
 
     if (settingAntiIdle) settingAntiIdle.checked = s.antiIdleEnabled;
     if (settingAntiIdleInterval) settingAntiIdleInterval.value = String(s.antiIdleInterval);
+    if (settingIosAutoReconnect) settingIosAutoReconnect.checked = s.iosAutoReconnectOnResume !== false;
     if (settingNotifyEnabled) settingNotifyEnabled.checked = s.notifyEnabled !== false;
     if (settingNotifySound) settingNotifySound.checked = s.notifySound !== false;
     if (settingSmartDbcs) settingSmartDbcs.checked = s.smartDbcsBackspace;
@@ -440,6 +489,9 @@ export class SettingsUI {
     if (settingFloatingNav) settingFloatingNav.checked = s.floatingNavEnabled !== false;
     if (settingWheelScroll) settingWheelScroll.checked = s.wheelScrollPage;
     if (settingMouseSideButton) settingMouseSideButton.value = s.mouseSideButtonAction || 'page';
+    if (settingTouchSwipeDirection) settingTouchSwipeDirection.value = s.touchSwipeDirection === 'natural' ? 'natural' : 'arrow';
+    if (settingMobileAutoReader) settingMobileAutoReader.checked = s.mobileAutoArticleReader !== false;
+    if (settingMobileAppMode) settingMobileAppMode.checked = s.mobileAppMode !== false;
     if (settingAutoCopy) settingAutoCopy.checked = s.autoCopySelection !== false;
     if (settingTheme) settingTheme.value = s.theme || 'pcman';
     if (settingCursorStyle) settingCursorStyle.value = s.cursorStyle || 'smart';
@@ -665,6 +717,7 @@ export class SettingsUI {
     const {
       settingAntiIdle,
       settingAntiIdleInterval,
+      settingIosAutoReconnect,
       settingNotifyEnabled,
       settingNotifySound,
       settingSmartDbcs,
@@ -672,6 +725,9 @@ export class SettingsUI {
       settingFloatingNav,
       settingWheelScroll,
       settingMouseSideButton,
+      settingTouchSwipeDirection,
+      settingMobileAutoReader,
+      settingMobileAppMode,
       settingAutoCopy,
       settingTheme,
       settingCursorStyle,
@@ -699,6 +755,10 @@ export class SettingsUI {
     const terminalFontScale = [0.84, 0.92, 0.98].includes(rawTermFontScale) ? rawTermFontScale : 0.92;
     const rawSideBtn = settingMouseSideButton ? settingMouseSideButton.value : 'page';
     const mouseSideButtonAction = ['page', 'nav', 'none'].includes(rawSideBtn) ? rawSideBtn : 'page';
+    const rawSwipeDir = this.elements.settingTouchSwipeDirection ? this.elements.settingTouchSwipeDirection.value : 'arrow';
+    const touchSwipeDirection = ['arrow', 'natural'].includes(rawSwipeDir) ? rawSwipeDir : 'arrow';
+    const mobileAutoArticleReader = this.elements.settingMobileAutoReader ? this.elements.settingMobileAutoReader.checked : true;
+    const mobileAppMode = this.elements.settingMobileAppMode ? this.elements.settingMobileAppMode.checked : true;
     const fontFamily = settingFontFamily ? settingFontFamily.value : 'auto';
     const customFont = settingCustomFont ? settingCustomFont.value.trim() : '';
     const cursorStyle = settingCursorStyle ? settingCursorStyle.value : 'smart';
@@ -721,6 +781,7 @@ export class SettingsUI {
 
     const antiIdleEnabled = settingAntiIdle ? settingAntiIdle.checked : true;
     const antiIdleInterval = settingAntiIdleInterval ? parseInt(settingAntiIdleInterval.value, 10) : 60;
+    const iosAutoReconnectOnResume = settingIosAutoReconnect ? settingIosAutoReconnect.checked : true;
 
     // Sync with native Rust background anti-idle system (24/7 background protected)
     safeInvoke('set_anti_idle', { enabled: antiIdleEnabled, intervalSecs: antiIdleInterval }).catch(() => {});
@@ -749,6 +810,7 @@ export class SettingsUI {
     this.settingsManager.saveSettings({
       antiIdleEnabled,
       antiIdleInterval,
+      iosAutoReconnectOnResume,
       notifyEnabled: isNotify,
       notifySound: isSound,
       smartDbcsBackspace: settingSmartDbcs ? settingSmartDbcs.checked : true,
@@ -756,6 +818,9 @@ export class SettingsUI {
       floatingNavEnabled,
       wheelScrollPage: settingWheelScroll ? settingWheelScroll.checked : true,
       mouseSideButtonAction,
+      touchSwipeDirection,
+      mobileAutoArticleReader,
+      mobileAppMode,
       autoCopySelection: settingAutoCopy ? settingAutoCopy.checked : true,
       imageUploadEnabled: settingImageUpload ? settingImageUpload.checked : true,
       imageUploadProvider: settingImageHostProvider ? settingImageHostProvider.value : 'imgur',

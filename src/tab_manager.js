@@ -3,6 +3,7 @@ import { AnsiParser } from './ansi_parser.js';
 import { TermView } from './term_view.js';
 import { settingsManager, getDefaultAddress } from './settings.js';
 import { isMac } from './keymap.js';
+import { isIOS } from './platform.js';
 import { resolveEnv, getShortcutTooltip } from './shortcuts_config.js';
 
 let tabCounter = 1;
@@ -97,6 +98,9 @@ export class TabManager {
     this.onSelectionComplete = null;
     this.onArticleClick = null;
     this.onBoardClick = null;
+    this.onTouchVerticalScroll = null;
+    this.getTouchSwipeMode = null;
+    this.onTabStatusChange = null;
     this.onBell = null;
     this.onTerminalResponse = null;
 
@@ -181,6 +185,12 @@ export class TabManager {
     tab.view.onBoardClick = (row) => this.onBoardClick?.(row, tab);
     tab.view.onShortcutClick = (shortcut) => this.onShortcutClick?.(shortcut, tab);
     tab.view.onContextMenu = (info) => this.onContextMenu?.(info, tab);
+    tab.view.onTouchSwipe = (dir, action) => this.onTouchSwipe?.(dir, action, tab);
+    tab.view.onTouchVerticalScroll = (dir, action, meta) => this.onTouchVerticalScroll?.(dir, action, tab, meta);
+    tab.view.getTouchSwipeMode = () => (this.getTouchSwipeMode ? this.getTouchSwipeMode() : 'arrow');
+    tab.view.onTwoFingerSwipe = (dir) => this.onTwoFingerSwipe?.(dir, tab);
+    tab.view.onBlankTap = (info) => this.onBlankTap?.(info, tab);
+    tab.view.canTouchSwipe = () => (this.canTouchSwipe ? this.canTouchSwipe(tab) : (tab.view.getBbsState() !== 'compose'));
     tab.parser.onResponse = (reply) => this.onTerminalResponse?.(tab, reply);
     tab.buf.onBell = () => this.onBell?.(tab);
 
@@ -582,6 +592,7 @@ export class TabManager {
         }
       }
       this.renderTabBar();
+      this.onTabStatusChange?.(tab, status);
       if (this.activeTabId === tabId) {
         this.onActiveTabChange?.(tab);
       }

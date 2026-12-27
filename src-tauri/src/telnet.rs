@@ -489,7 +489,7 @@ impl BbsConnection {
                     .map_err(|e| format!("啟動 Shell 失敗: {}", e))?;
 
                 // Switch SSH session to non-blocking mode for full-duplex non-blocking IO and instant user key writing
-                sess.set_keepalive(false, 2);
+                sess.set_keepalive(true, 2);
                 sess.set_blocking(false);
 
                 Ok((Arc::new(std::sync::Mutex::new(channel)), Arc::new(std::sync::Mutex::new(sess))))
@@ -1145,17 +1145,14 @@ impl BbsConnection {
             self.record_activity();
 
             if let Some(session) = &self.ssh_session {
-                // 1. Maintain SSH transport layer & NAT router connection
-                let _ = session.lock().ok().and_then(|session| session.keepalive_send().ok());
-
-                // 2. Prevent PTT BBS application idle timeout (Anti-Idle):
-                // Send Down Arrow followed by Up Arrow (\x1bOB\x1bOA) only if keys are not suppressed.
-                let suppressed = global_suppressed || self.keys_suppressed.load(Ordering::Relaxed);
-                if !suppressed {
-                    self.send_raw(b"\x1bOB\x1bOA").is_ok()
-                } else {
-                    false
-                }
+                // Maintain SSH transport layer & NAT router connection via SSH protocol keepalive only.
+                // Per PttCurrent #8, never inject terminal keys (\x1bOB\x1bOA or \x00) into the BBS input stream.
+                let _ = (global_suppressed, self.keys_suppressed.load(Ordering::Relaxed));
+                session
+                    .lock()
+                    .ok()
+                    .and_then(|session| session.keepalive_send().ok())
+                    .is_some()
             } else {
                 // Telnet IAC DO TIMING-MARK (RFC 860 Option 6) triggers an immediate WONT TIMING-MARK reply.
                 self.send_raw(&[0xFF, 0xFD, 0x06]).is_ok()
@@ -1177,7 +1174,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keepalive_sends_terminal_arrow_pair_for_ssh_and_nop_for_telnet() {
+    fn keepalive_uses_ssh_protocol_without_terminal_keys_and_timing_mark_for_telnet() {
         struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
         impl Write for Capture {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -1188,7 +1185,7 @@ mod tests {
         }
         let wire = Arc::new(std::sync::Mutex::new(Vec::new()));
         let session = ssh2::Session::new().unwrap();
-        session.set_keepalive(false, 2);
+        session.set_keepalive(true, 2);
         let mut conn = BbsConnection {
             session: 0, attempt: None,
             writer: Arc::new(std::sync::Mutex::new(Box::new(Capture(wire.clone())))),
@@ -1197,15 +1194,13 @@ mod tests {
             last_activity: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
             keys_suppressed: Arc::new(AtomicBool::new(false)),
         };
-        // For SSH: must write Down+Up arrow keys (\x1bOB\x1bOA) to terminal to reset BBS idle timer,
-        // and must NEVER send \x00 (NUL) which triggers jumping to mailbox.
-        assert!(conn.check_and_send_keepalive(0, false));
-        assert_eq!(*wire.lock().unwrap(), b"\x1bOB\x1bOA".to_vec());
-        assert!(!wire.lock().unwrap().contains(&0x00));
+        // For SSH: must NOT inject terminal arrow keys (\x1bOB\x1bOA) or NUL (\x00) into the BBS input stream.
+        let _ = conn.check_and_send_keepalive(0, false);
+        assert!(wire.lock().unwrap().is_empty());
 
-        // When keys are suppressed: must NOT send terminal arrow keys (\x1bOB\x1bOA)
+        // When keys are suppressed: must still NOT write anything to the terminal channel.
         wire.lock().unwrap().clear();
-        assert!(!conn.check_and_send_keepalive(0, true));
+        let _ = conn.check_and_send_keepalive(0, true);
         assert!(wire.lock().unwrap().is_empty());
 
         // For Telnet: must send IAC DO TIMING-MARK (\xFF\xFD\x06) even when keys are suppressed

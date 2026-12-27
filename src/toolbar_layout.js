@@ -88,6 +88,7 @@ export function applyToolbarButtonLayout({
   pinnedIds,
   tabBarActionsEl,
   toolbarActionsEl,
+  mobileFixedEndEl = null,
   collapseBtnEl = null,
   statusIndicatorEl = null,
   isMobile = false,
@@ -105,7 +106,11 @@ export function applyToolbarButtonLayout({
       const btn = getBtn(id);
       if (btn) {
         if (btn.dataset) btn.dataset.pinned = 'false';
-        toolbarActionsEl.appendChild(btn);
+        if (isMobile && mobileFixedEndEl && id === 'settings-btn') {
+          mobileFixedEndEl.appendChild(btn);
+        } else {
+          toolbarActionsEl.appendChild(btn);
+        }
       }
     }
     if (collapseBtnEl) toolbarActionsEl.appendChild(collapseBtnEl);

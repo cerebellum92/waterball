@@ -9,7 +9,8 @@ export class BookmarksUI {
     bookmarksSelect,
     addBookmarkBtn,
     bookmarkList,
-    inputs: { bmInputName, bmInputAddr, bmInputEnc, bmInputUser, bmInputPass, bmBtnAdd, btnResetDefaultBookmarks },
+    inputs: { bmInputName, bmInputAddr, bmInputEnc, bmInputUser, bmInputPass, bmInputTotp, bmBtnAdd, btnResetDefaultBookmarks },
+    iosVault = null,
     onConnect,
     onCloseModal,
     onFocusTerminal,
@@ -22,7 +23,8 @@ export class BookmarksUI {
     this.bookmarksSelect = bookmarksSelect;
     this.addBookmarkBtn = addBookmarkBtn;
     this.bookmarkList = bookmarkList;
-    this.inputs = { bmInputName, bmInputAddr, bmInputEnc, bmInputUser, bmInputPass, bmBtnAdd, btnResetDefaultBookmarks };
+    this.inputs = { bmInputName, bmInputAddr, bmInputEnc, bmInputUser, bmInputPass, bmInputTotp, bmBtnAdd, btnResetDefaultBookmarks };
+    this.iosVault = iosVault;
     this.onConnect = onConnect || (() => {});
     this.onCloseModal = onCloseModal || (() => {});
     this.onFocusTerminal = onFocusTerminal || (() => {});
@@ -72,7 +74,7 @@ export class BookmarksUI {
     }
 
     // Inline Bookmark Add in Settings Modal
-    const { bmBtnAdd, bmInputName, bmInputAddr, bmInputEnc, bmInputUser, bmInputPass, btnResetDefaultBookmarks } = this.inputs;
+    const { bmBtnAdd, bmInputName, bmInputAddr, bmInputEnc, bmInputUser, bmInputPass, bmInputTotp, btnResetDefaultBookmarks } = this.inputs;
     if (bmBtnAdd) {
       bmBtnAdd.addEventListener('click', async () => {
         const name = bmInputName?.value?.trim();
@@ -80,6 +82,7 @@ export class BookmarksUI {
         const enc = bmInputEnc?.value || 'big5';
         const user = bmInputUser?.value?.trim() || '';
         const pass = bmInputPass?.value?.trim() || '';
+        const totp = bmInputTotp?.value?.trim() || '';
 
         if (!name || !addr) {
           if (bmInputName && !name) bmInputName.focus();
@@ -87,18 +90,45 @@ export class BookmarksUI {
           return;
         }
 
-        await this.settingsManager.addBookmark({
-          name,
-          address: addr,
-          encoding: enc,
-          username: user,
-          password: pass,
-        });
+        if (this.iosVault && user) {
+          const bmId = 'bm-' + Date.now();
+          try {
+            const res = await this.iosVault.save({
+              bookmarkId: bmId,
+              username: user,
+              password: pass,
+              totpSecret: totp,
+              clearTotp: false,
+            });
+            await this.settingsManager.addBookmark({
+              id: bmId,
+              name,
+              address: addr,
+              encoding: enc,
+              username: user,
+              password: '',
+              hasIosVault: true,
+              hasIosTotp: Boolean(res?.has_totp),
+            });
+          } catch (err) {
+            this.onShowToast(`⚠️ 儲存 Face ID 安全晶片失敗：${err?.message || err}`);
+            return;
+          }
+        } else {
+          await this.settingsManager.addBookmark({
+            name,
+            address: addr,
+            encoding: enc,
+            username: user,
+            password: pass,
+          });
+        }
 
         if (bmInputName) bmInputName.value = '';
         if (bmInputAddr) bmInputAddr.value = '';
         if (bmInputUser) bmInputUser.value = '';
         if (bmInputPass) bmInputPass.value = '';
+        if (bmInputTotp) bmInputTotp.value = '';
         this.renderBookmarksSelect();
         this.renderBookmarkList();
       });
@@ -147,9 +177,11 @@ export class BookmarksUI {
 
       const info = document.createElement('div');
       info.className = 'bm-info';
-      const autoLoginBadge = (bm.username && bm.password)
-        ? `<span style="font-size: 11px; background: rgba(63, 185, 80, 0.18); color: var(--green); border: 1px solid rgba(63, 185, 80, 0.4); padding: 1px 6px; border-radius: 4px; margin-left: 6px;">🔐 自動登入 (${bm.username})</span>`
-        : '';
+      const autoLoginBadge = (this.iosVault && bm.hasIosVault && bm.username)
+        ? `<span class="bm-vault-badge${bm.hasIosTotp ? ' has-totp' : ''}">🔐 ${bm.hasIosTotp ? 'Face ID + 2FA' : 'Face ID'} (${bm.username})</span>`
+        : ((bm.username && bm.password)
+          ? `<span style="font-size: 11px; background: rgba(63, 185, 80, 0.18); color: var(--green); border: 1px solid rgba(63, 185, 80, 0.4); padding: 1px 6px; border-radius: 4px; margin-left: 6px;">🔐 自動登入 (${bm.username})</span>`
+          : '');
       info.innerHTML = `
         <div class="bm-name">${bm.name} ${autoLoginBadge}</div>
         <div class="bm-address">${bm.address} [${bm.encoding || 'big5'}]</div>
@@ -181,6 +213,9 @@ export class BookmarksUI {
       delBtn.textContent = '刪除';
       delBtn.onclick = async (e) => {
         e.stopPropagation();
+        if (this.iosVault && bm.hasIosVault) {
+          try { await this.iosVault.delete(bm.id); } catch (_) {}
+        }
         await this.settingsManager.deleteBookmark(bm.id);
         this.renderBookmarksSelect();
         this.renderBookmarkList();
@@ -197,10 +232,28 @@ export class BookmarksUI {
 
   async renderInlineBookmarkEdit(item, bm) {
     let existingPass = '';
-    if (bm.password) {
+    let legacyPass = '';
+    if (!this.iosVault && bm.password) {
       const creds = await this.settingsManager.getDecryptedCredentials(bm);
       existingPass = creds?.password || '';
+    } else if (this.iosVault && !bm.hasIosVault && bm.password) {
+      const creds = await this.settingsManager.getDecryptedCredentials(bm);
+      legacyPass = creds?.password || '';
     }
+
+    const iosTotpHtml = this.iosVault
+      ? `
+        <div class="bm-edit-row bm-ios-totp-row">
+          <input type="text" id="edit-totp-${bm.id}" placeholder="${bm.hasIosTotp ? '已儲存 2FA 金鑰（留空保留原金鑰）' : '2FA 驗證金鑰 / otpauth:// (選填)'}" autocomplete="off" autocapitalize="off" spellcheck="false" />
+        </div>
+        ${bm.hasIosTotp ? `<label class="checkbox-label bm-clear-totp-label"><input type="checkbox" id="edit-clear-totp-${bm.id}" /><span>清除已儲存的 2FA 金鑰</span></label>` : ''}
+        <div class="bm-vault-hint">帳密與 2FA 金鑰僅存於本機 Face ID 安全晶片，不上傳 iCloud 或任何伺服器。</div>
+      `
+      : '';
+
+    const passPlaceholder = (this.iosVault && bm.hasIosVault)
+      ? '自動登入密碼（留空保留原密碼）'
+      : '自動登入密碼 (選填)';
 
     item.innerHTML = `
       <div class="bm-edit-box">
@@ -216,8 +269,9 @@ export class BookmarksUI {
         </div>
         <div class="bm-edit-row">
           <input type="text" id="edit-user-${bm.id}" value="${bm.username || ''}" placeholder="自動登入帳號 (選填)" />
-          <input type="password" id="edit-pass-${bm.id}" value="${existingPass}" placeholder="自動登入密碼 (選填)" />
+          <input type="password" id="edit-pass-${bm.id}" value="${existingPass}" placeholder="${passPlaceholder}" />
         </div>
+        ${iosTotpHtml}
         <div class="bm-edit-actions">
           <button id="edit-cancel-${bm.id}" class="btn-secondary">✕ 取消</button>
           <button id="edit-save-${bm.id}" class="btn-primary">💾 儲存修改</button>
@@ -232,14 +286,55 @@ export class BookmarksUI {
       const newEnc = document.getElementById(`edit-enc-${bm.id}`)?.value || 'big5';
       const newUser = document.getElementById(`edit-user-${bm.id}`)?.value?.trim() || '';
       const newPass = document.getElementById(`edit-pass-${bm.id}`)?.value?.trim() || '';
+      const newTotp = document.getElementById(`edit-totp-${bm.id}`)?.value?.trim() || '';
+      const clearTotp = Boolean(document.getElementById(`edit-clear-totp-${bm.id}`)?.checked);
 
-      await this.settingsManager.updateBookmark(bm.id, {
-        name: newName,
-        address: newAddr,
-        encoding: newEnc,
-        username: newUser,
-        password: newPass,
-      });
+      if (this.iosVault) {
+        if (!newUser) {
+          if (bm.hasIosVault) {
+            try { await this.iosVault.delete(bm.id); } catch (_) {}
+          }
+          await this.settingsManager.updateBookmark(bm.id, {
+            name: newName,
+            address: newAddr,
+            encoding: newEnc,
+            username: '',
+            password: '',
+            hasIosVault: false,
+            hasIosTotp: false,
+          });
+        } else {
+          try {
+            const res = await this.iosVault.save({
+              bookmarkId: bm.id,
+              username: newUser,
+              password: newPass || legacyPass,
+              totpSecret: newTotp,
+              clearTotp,
+            });
+            await this.settingsManager.updateBookmark(bm.id, {
+              name: newName,
+              address: newAddr,
+              encoding: newEnc,
+              username: newUser,
+              password: '',
+              hasIosVault: true,
+              hasIosTotp: Boolean(res?.has_totp),
+            });
+          } catch (err) {
+            this.onShowToast(`⚠️ 儲存 Face ID 安全晶片失敗：${err?.message || err}`);
+            return;
+          }
+        }
+      } else {
+        await this.settingsManager.updateBookmark(bm.id, {
+          name: newName,
+          address: newAddr,
+          encoding: newEnc,
+          username: newUser,
+          password: newPass,
+        });
+      }
 
       this.renderBookmarksSelect();
       this.renderBookmarkList();

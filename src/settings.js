@@ -39,6 +39,7 @@ export const DEFAULT_SETTINGS = {
   antiIdleEnabled: true,
   antiIdleInterval: 60, // seconds
   autoReconnect: false,
+  iosAutoReconnectOnResume: true,
 
   // Notifications
   notifyEnabled: true,
@@ -50,6 +51,9 @@ export const DEFAULT_SETTINGS = {
   floatingNavEnabled: true,
   wheelScrollPage: true,
   mouseSideButtonAction: 'page', // 'page' (PageUp/Down) | 'nav' (Left/Right) | 'none'
+  touchSwipeDirection: 'arrow', // 'arrow' | 'natural'
+  mobileAutoArticleReader: true,
+  mobileAppMode: true,
   autoCopySelection: true,
   imageUploadEnabled: true,
   imageUploadProvider: 'imgur', // 'imgur' | 'catbox' | 'custom'

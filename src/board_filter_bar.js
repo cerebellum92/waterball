@@ -8,7 +8,7 @@ const FILTER_MODES = {
   push: { triggerKey: 'Z', placeholder: '最低推數（例：100、30）', labelPrefix: '推數 ≥' },
 };
 
-const PROMPT_REGEX = /搜尋|請輸入|推文數|標題|作者|類別|關鍵字|增加條件|標記/i;
+const PROMPT_REGEX = /搜尋|請輸入|推文數|留言數|標題|作者|類別|關鍵字|增加條件|標記/i;
 const FILTERED_LIST_REGEX = /系列文章|相關文章|搜尋系列|標題搜尋|推文搜尋|同作者|搜尋結果/i;
 const FAILED_FILTER_REGEX = /找不到符合條件|沒有相關文章|搜尋服務異常|已達搜尋條件上限/i;
 
@@ -96,6 +96,7 @@ export class BoardFilterBar {
     connectionCtrl = null,
     onShowToast = () => {},
     onFocusTerminal = () => {},
+    onStateChange = null,
     storage = typeof localStorage !== 'undefined' ? localStorage : null,
     doc = typeof document !== 'undefined' ? document : null,
     win = typeof window !== 'undefined' ? window : null,
@@ -108,6 +109,7 @@ export class BoardFilterBar {
     this.connectionCtrl = connectionCtrl;
     this.onShowToast = onShowToast;
     this.onFocusTerminal = onFocusTerminal;
+    this.onStateChange = onStateChange;
     this.storage = storage;
     this.doc = doc;
     this.win = win;
@@ -118,6 +120,7 @@ export class BoardFilterBar {
     this.isBusy = false;
     this.selectedMode = 'title';
     this.collapsed = true;
+    this.dockPlacement = 'side';
     this.animTimer = null;
     this._outsidePointerHandler = null;
     this._pendingApplied = null;
@@ -274,10 +277,12 @@ export class BoardFilterBar {
 
     if (this.win?.addEventListener && !this._outsidePointerHandler) {
       this._outsidePointerHandler = (e) => {
+        if (this.dockPlacement === 'bottom' || this.dockPlacement === 'portrait-slot') return;
         if (this.collapsed || !this.barEl) return;
         if (this.barEl.classList?.contains?.('hidden')) return;
         if (this.barEl.contains?.(e?.target)) return;
-        this.setCollapsed(true, { animate: true });
+        if (this.dockPlacement === 'landscape-popover' && e?.target?.closest?.('#ipad-bottom-dock')) return;
+        this.setCollapsed(true, { animate: this.dockPlacement === 'side' });
       };
       this.win.addEventListener('pointerdown', this._outsidePointerHandler, true);
     }
@@ -293,6 +298,7 @@ export class BoardFilterBar {
     this.activeStackEl = activeStackEl;
     this.activeChipEl = null;
     this.clearBtn = clearBtn;
+    this.collapseBtn = collapseBtn;
     this.presetBtns = [boomBtn, push30Btn, push10Btn];
     this.updateCollapsedUi();
   }
@@ -308,7 +314,20 @@ export class BoardFilterBar {
 
   updatePosition({ animate = false } = {}) {
     if (!this.barEl) return null;
-    const { containerEl = null, canvasEl = null } = this.getLayoutState?.() || {};
+    const { containerEl = null, canvasEl = null, slotEl = null } = this.getLayoutState?.() || {};
+    if (this.dockPlacement === 'portrait-slot') {
+      const slotRect = slotEl?.getBoundingClientRect?.();
+      if (slotRect && slotRect.width > 0 && slotRect.height > 0) {
+        this._setCssVar('--bf-slot-top', `${Math.round(slotRect.top)}px`);
+        this._setCssVar('--bf-slot-left', `${Math.round(slotRect.left)}px`);
+        this._setCssVar('--bf-slot-width', `${Math.round(slotRect.width)}px`);
+        this._setCssVar('--bf-slot-height', `${Math.round(slotRect.height)}px`);
+      }
+      return null;
+    }
+    if (this.dockPlacement === 'landscape-popover' || this.dockPlacement === 'bottom') {
+      return null;
+    }
     const containerRect = containerEl?.getBoundingClientRect?.();
     if (!containerRect || containerRect.width <= 0 || containerRect.height <= 0) {
       return null;
@@ -346,24 +365,61 @@ export class BoardFilterBar {
     return layout;
   }
 
-  setCollapsed(collapsed, { animate = true } = {}) {
+  getStateSummary(tabId = this.getActiveTab?.()?.id) {
+    return {
+      visible: Boolean(this.barEl && !this.barEl.classList?.contains?.('hidden')),
+      collapsed: this.collapsed,
+      filterCount: this.getFilterStack(tabId).length,
+      isFiltered: Boolean(this.pillBtn?.classList?.contains?.('is-filtered')),
+    };
+  }
+
+  _emitStateChange() {
+    this.onStateChange?.(this.getStateSummary());
+  }
+
+  setCollapsed(collapsed, { animate = true, focusInput } = {}) {
     const next = Boolean(collapsed);
     const changed = this.collapsed !== next;
     this.collapsed = next;
     this.updateCollapsedUi();
-    this.updatePosition({ animate: animate && changed });
+    this.updatePosition({ animate: animate && changed && this.dockPlacement === 'side' });
+    const shouldFocus = focusInput !== undefined ? Boolean(focusInput) : this.dockPlacement === 'side';
     if (!next) {
-      this.inputEl?.focus?.();
+      if (shouldFocus) this.inputEl?.focus?.();
     } else if (changed) {
       this.inputEl?.blur?.();
-      this.onFocusTerminal(true);
+      if (this.dockPlacement === 'side') {
+        this.onFocusTerminal(true);
+      }
     }
+    this._emitStateChange();
   }
 
   updateCollapsedUi() {
-    this.barEl?.classList.toggle('is-collapsed', this.collapsed);
-    this.dockPillEl?.classList.toggle('hidden', !this.collapsed);
-    this.panelEl?.classList.toggle('hidden', this.collapsed);
+    const isBottom = this.dockPlacement === 'bottom';
+    const isPortraitSlot = this.dockPlacement === 'portrait-slot';
+    const isLandscapePopover = this.dockPlacement === 'landscape-popover';
+    this.barEl?.classList.toggle('is-collapsed', (isBottom || isPortraitSlot || isLandscapePopover) ? false : this.collapsed);
+    this.barEl?.classList.toggle('is-portrait-hidden', isPortraitSlot && this.collapsed);
+    this.barEl?.classList.toggle('is-popover-closed', isLandscapePopover && this.collapsed);
+    this.dockPillEl?.classList.toggle('hidden', isBottom || isPortraitSlot || isLandscapePopover || !this.collapsed);
+    this.panelEl?.classList.toggle('hidden', (isPortraitSlot || isLandscapePopover) ? this.collapsed : (!isBottom && this.collapsed));
+    if (this.collapseBtn) {
+      if (isPortraitSlot) {
+        this.collapseBtn.textContent = '🛠️';
+        this.collapseBtn.title = '切換回看板工具列';
+        this.collapseBtn.setAttribute?.('aria-label', '切換回看板工具列');
+      } else if (isLandscapePopover) {
+        this.collapseBtn.textContent = '✕';
+        this.collapseBtn.title = '收合篩選列';
+        this.collapseBtn.setAttribute?.('aria-label', '收合篩選列');
+      } else {
+        this.collapseBtn.textContent = '›';
+        this.collapseBtn.title = '收合回右側';
+        this.collapseBtn.setAttribute?.('aria-label', '收合回右側');
+      }
+    }
   }
 
   scheduleSync(delayMs = 80) {
@@ -494,12 +550,35 @@ export class BoardFilterBar {
         }
       }
     }
-    const { isSplit = false, isMobile = false } = this.getLayoutState?.() || {};
+    const {
+      isSplit = false,
+      isMobile = false,
+      allowOnTouch = false,
+      allowBoardFilter = true,
+      dockPlacement = 'side',
+    } = this.getLayoutState?.() || {};
+    const nextPlacement = ['bottom', 'portrait-slot', 'landscape-popover'].includes(dockPlacement)
+      ? dockPlacement
+      : 'side';
+    if (this.dockPlacement !== nextPlacement) {
+      this.dockPlacement = nextPlacement;
+      if (nextPlacement === 'portrait-slot') {
+        this.collapsed = false;
+      } else if (nextPlacement === 'landscape-popover') {
+        this.collapsed = true;
+      }
+    }
+    this.barEl.classList.toggle('mode-bottom-dock', this.dockPlacement === 'bottom');
+    this.barEl.classList.toggle('mode-portrait-slot', this.dockPlacement === 'portrait-slot');
+    this.barEl.classList.toggle('mode-landscape-popover', this.dockPlacement === 'landscape-popover');
     const bbsState = tab?.view?.getBbsState?.() || 'unknown';
-    const visible = Boolean(tab?.isConnected && !isSplit && !isMobile && (bbsState === 'article-list' || this.isBusy));
+    const visible = Boolean(allowBoardFilter && tab?.isConnected && !isSplit && (!isMobile || allowOnTouch) && (bbsState === 'article-list' || this.isBusy));
 
     this.barEl.classList.toggle('hidden', !visible);
-    if (!visible) return false;
+    if (!visible) {
+      this._emitStateChange();
+      return false;
+    }
 
     const screen = this.getScreenText(tab);
     const board = detectCurrentBoard(tab.buf) || '';
@@ -543,6 +622,7 @@ export class BoardFilterBar {
     }
     this.updateCollapsedUi();
     this.updatePosition({ animate: false });
+    this._emitStateChange();
     return true;
   }
 

@@ -17,6 +17,10 @@ export class ContextMenuController {
     isArticleScreen,
     onSaveArticle,
     onAiSummary,
+    onPaste,
+    onPasteAndEnter,
+    onSendEnter,
+    getSiteCapabilities = null,
   }) {
     this.contextMenuEl = contextMenuEl;
     this.blacklistManager = blacklistManager;
@@ -30,6 +34,10 @@ export class ContextMenuController {
     this.isArticleScreen = isArticleScreen || (() => false);
     this.onSaveArticle = onSaveArticle || (() => {});
     this.onAiSummary = onAiSummary || (() => {});
+    this.onPaste = onPaste || (() => {});
+    this.onPasteAndEnter = onPasteAndEnter || (() => {});
+    this.onSendEnter = onSendEnter || (() => {});
+    this.getSiteCapabilities = typeof getSiteCapabilities === 'function' ? getSiteCapabilities : null;
 
     this.activeTarget = '';
     this.activeTab = null;
@@ -40,7 +48,28 @@ export class ContextMenuController {
   initEventListeners() {
     if (!this.contextMenuEl) return;
 
+    const ctxPaste = document.getElementById('ctx-paste');
+    const ctxPasteEnter = document.getElementById('ctx-paste-enter');
+    const ctxSendEnter = document.getElementById('ctx-send-enter');
     const ctxCopy = document.getElementById('ctx-copy');
+
+    ctxPaste?.addEventListener('click', () => {
+      const tab = this.activeTab;
+      this.hide();
+      this.onPaste(tab);
+    });
+
+    ctxPasteEnter?.addEventListener('click', () => {
+      const tab = this.activeTab;
+      this.hide();
+      this.onPasteAndEnter(tab);
+    });
+
+    ctxSendEnter?.addEventListener('click', () => {
+      const tab = this.activeTab;
+      this.hide();
+      this.onSendEnter(tab);
+    });
     const ctxCopyAnsi = document.getElementById('ctx-copy-ansi');
     const ctxSearchGoogle = document.getElementById('ctx-search-google');
     const ctxWaterballSend = document.getElementById('ctx-waterball-send');
@@ -216,22 +245,33 @@ export class ContextMenuController {
       }
     }
 
+    const isConnected = Boolean(tab?.isConnected);
+    document.getElementById('ctx-paste')?.classList.toggle('hidden', !isConnected);
+    document.getElementById('ctx-paste-enter')?.classList.toggle('hidden', !isConnected);
+    document.getElementById('ctx-send-enter')?.classList.toggle('hidden', !isConnected);
+    document.getElementById('ctx-paste-sep')?.classList.toggle('hidden', !isConnected);
+
+    const caps = this.getSiteCapabilities ? this.getSiteCapabilities(tab) : null;
+    document.getElementById('ctx-picket-report')?.classList.toggle('site-cap-hidden', Boolean(caps && !caps.picketReport));
+
     const inArticle = Boolean(tab?.buf && this.isArticleScreen?.(tab));
-    document.getElementById('ctx-article-sep')?.classList.toggle('hidden', !inArticle);
-    document.getElementById('ctx-save-article')?.classList.toggle('hidden', !inArticle);
-    document.getElementById('ctx-ai-summary')?.classList.toggle('hidden', !inArticle);
+    const showSave = Boolean(inArticle && (!caps || caps.quickSaveArticle));
+    const showAi = Boolean(inArticle && (!caps || caps.aiSummary));
+    document.getElementById('ctx-article-sep')?.classList.toggle('hidden', !(showSave || showAi));
+    document.getElementById('ctx-save-article')?.classList.toggle('hidden', !showSave);
+    document.getElementById('ctx-ai-summary')?.classList.toggle('hidden', !showAi);
 
     // Positioning with edge collision prevention
     this.contextMenuEl.classList.remove('hidden');
-    const menuW = 220;
-    const menuH = 260;
+    const menuW = this.contextMenuEl.offsetWidth || 220;
+    const menuH = this.contextMenuEl.offsetHeight || 340;
     let posX = info.clientX;
     let posY = info.clientY;
 
-    if (posX + menuW > window.innerWidth) {
+    if (posX + menuW > window.innerWidth - 10) {
       posX = window.innerWidth - menuW - 10;
     }
-    if (posY + menuH > window.innerHeight) {
+    if (posY + menuH > window.innerHeight - 10) {
       posY = window.innerHeight - menuH - 10;
     }
 

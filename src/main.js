@@ -23,7 +23,7 @@ if (isTouchDevice() || isIOS()) {
   document.body.classList.add('is-mobile', 'is-touch');
 }
 
-import { ConnectionController } from './connection_controller.js';
+import { ConnectionController, parseAddress } from './connection_controller.js';
 import { TerminalPasteTransaction } from './paste_transaction.js';
 import { ImeController } from './ime_controller.js';
 import { BookmarksUI } from './bookmarks_ui.js';
@@ -40,6 +40,7 @@ import { ShortcutsModal } from './shortcuts_modal.js';
 import { FloatingNavDock, computeWindowFitInnerSize } from './floating_nav_dock.js';
 import { QuickConnectUI } from './quick_connect_ui.js';
 import { BoardFilterBar } from './board_filter_bar.js';
+import { getSiteCapabilities, applyStationToolbarVisibility } from './site_capabilities.js';
 import { savedArticlesManager } from './saved_articles.js';
 import { SavedArticlesModal } from './saved_articles_ui.js';
 import { ArticleParser } from './article_reader.js';
@@ -88,6 +89,7 @@ const collapseToolbarBtn = document.getElementById('collapse-toolbar-btn');
 const floatingExpandBtn = document.getElementById('floating-expand-btn');
 const toolbar = document.getElementById('toolbar');
 const toolbarActions = document.getElementById('toolbar-actions');
+const mobileToolbarFixedEnd = document.getElementById('mobile-toolbar-fixed-end');
 const tabStrip = document.getElementById('tab-strip') || tabBar;
 const tabBarActions = document.getElementById('tab-bar-actions');
 const statusIndicator = document.getElementById('status-indicator');
@@ -216,10 +218,26 @@ const liveChatModal = new LiveChatModal({
   onHideUserTooltip: () => {
     userTagsUI.hideTooltip();
   },
-  onOpenReader: (tab, article) => {
-    articleReader.open(tab, article);
+  onOpenReader: (tab) => {
+    if (!tab?.isConnected || !tab?.buf) {
+      mobileBbsShell?.scheduleSync?.();
+      return;
+    }
+    const screenLines = articleReader.getScreenLines(tab.buf);
+    if (articleReader.isArticleScreen(screenLines)) {
+      void articleReader.open(tab, { openedFromList: isMobileAppModeDesired() });
+    } else if (tab.view?.getBbsState?.() === 'article-list') {
+      armAutoOpenReader(tab, { isMail: false, force: true });
+      connectionCtrl.sendDataToTab(tab.id, '\r');
+    } else {
+      showGlobalToast('目前終端機不在文章畫面中');
+      mobileBbsShell?.sync?.();
+    }
   },
-  onStateChange: () => connectionCtrl?.syncAntiIdleSuppression?.(),
+  onStateChange: () => {
+    connectionCtrl?.syncAntiIdleSuppression?.();
+    if (!liveChatModal?.isOpen) mobileBbsShell?.scheduleSync?.();
+  },
   getUserId: (tab = tabManager.getActiveTab()) => connectionCtrl.autoLoginManager?.sessions?.get(tab?.id)?.username || settingsManager?.bookmarks?.find(b => b.username)?.username || '',
 });
 
@@ -233,6 +251,8 @@ function areAnyModalsOpen() {
   if (tabManager && tabManager.isTabSwitcherOpen && tabManager.isTabSwitcherOpen()) return true;
   if (settingsUI && settingsUI.isOpen()) return true;
   if (articleReader && articleReader.isOpen) return true;
+  if (mailComposer && mailComposer.isOpen) return true;
+  if (articleComposer && articleComposer.isOpen) return true;
   if (searchWidget && searchWidget.isOpen) return true;
   if (pushHelper && (pushHelper.isOpen || pushHelper.isPushing)) return true;
   if (paletteWidget && paletteWidget.isOpen) return true;
@@ -254,6 +274,7 @@ const imeCtrl = new ImeController({
   tabManager,
   onSendData: (data) => { if (!terminalPaste.busy) connectionCtrl.sendData(data); },
   getModalOpenStates: areAnyModalsOpen,
+  isTouchDevice: isTouchDevice() || isIOS(),
 });
 
 // 4. Connection Controller
@@ -268,6 +289,49 @@ const connectionCtrl = new ConnectionController({
   getModalOpenStates: areAnyModalsOpen,
 });
 
+const iosVault = null;
+const iosAutoReconnect = null;
+const iosReconnectModalEl = null;
+
+function resolveVaultBookmarkForAddress(rawAddr) {
+  const addr = String(rawAddr || '').trim();
+  if (!addr) return null;
+  const vaultBms = settingsManager.bookmarks.filter((b) => Boolean(b.hasIosVault));
+  if (vaultBms.length === 0) return null;
+  const exact = vaultBms.find((b) => b.address === addr);
+  if (exact) return exact;
+  let parsed;
+  try { parsed = parseAddress(addr); } catch { return null; }
+  if (!parsed?.host) return null;
+  const byHostPort = vaultBms.find((b) => {
+    try {
+      const bp = parseAddress(b.address);
+      return bp.host === parsed.host && (!parsed.port || bp.port === parsed.port);
+    } catch { return false; }
+  });
+  if (byHostPort) return byHostPort;
+  return vaultBms.find((b) => {
+    try { return parseAddress(b.address).host === parsed.host; } catch { return false; }
+  }) || null;
+}
+
+function connectWithOptionalIosVault(bm = null) {
+  const activeTab = tabManager.getActiveTab();
+  if (iosAutoReconnect) {
+    const targetBm = bm || resolveVaultBookmarkForAddress(addressInput?.value);
+    if (targetBm?.hasIosVault) {
+      void iosAutoReconnect.connectIfVaultEnabled(targetBm);
+      return;
+    }
+    if (activeTab?.id) iosAutoReconnect.recordManualConnect(activeTab.id, bm);
+  }
+  connectionCtrl.connect(bm);
+}
+
+connectionCtrl.onConnectRequest = () => connectWithOptionalIosVault(null);
+connectionCtrl.onManualDisconnect = (tabId) => iosAutoReconnect?.recordManualDisconnect(tabId);
+tabManager.onTabStatusChange = (tab, status) => iosAutoReconnect?.onTabStatusChange(tab, status);
+
 if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined' && document.body) {
   const modalObserver = new MutationObserver(() => {
     connectionCtrl.syncAntiIdleSuppression();
@@ -281,6 +345,53 @@ if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined' &
 
 articleReader.getConnectionSession = id => connectionCtrl.getConnectionSession(id);
 articleReader.sendToTab = (id, text, session) => connectionCtrl.sendDataToTabAndWait(id, text, session);
+articleReader.getSwipeMode = () => settingsManager.settings.touchSwipeDirection || 'arrow';
+articleReader.isAppMode = () => isMobileAppModeDesired();
+articleReader.isAiSummarySupported = () => getActiveSiteCapabilities().aiSummary;
+liveChatModal.isAppMode = () => isMobileAppModeDesired();
+articleReader.onShowGestureBadge = (text) => showTouchGestureBadge(text);
+articleReader.onOpenPushHelper = () => pushHelper.open();
+articleReader.onReplyMail = (article) => {
+  const rawAuthor = String(article?.author || '').trim();
+  const to = rawAuthor ? rawAuthor.split('(')[0].trim() : '';
+  const rawTitle = String(article?.title || '').trim();
+  const subject = !rawTitle ? '' : (/^Re:/i.test(rawTitle) ? rawTitle : `Re: ${rawTitle}`);
+  const originalLines = Array.isArray(article?.bodyBlocks)
+    ? article.bodyBlocks.map((b) => String(b?.text ?? ''))
+    : [];
+  mailComposer?.open?.({ mode: 'reply', to, subject, originalLines, originalAuthor: rawAuthor });
+};
+articleReader.onReplyArticle = (article) => {
+  const board = article?.board || article?.aidBoard || '';
+  const rawTitle = String(article?.title || '').trim();
+  const author = String(article?.author || '').trim();
+  const originalLines = Array.isArray(article?.bodyBlocks)
+    ? article.bodyBlocks.map((b) => String(b?.text ?? ''))
+    : [];
+  articleComposer?.open?.({ mode: 'reply', board, title: rawTitle, author, originalLines });
+};
+articleReader.onClose = ({ returnToList, switchToTerminal, tab }) => {
+  cancelAutoOpenReader();
+  if (switchToTerminal) {
+    mobileShellUserOverride = 'terminal';
+    syncMobileShellToggleBtn();
+    mobileBbsShell?.clearHold?.();
+    mobileBbsShell?.sync?.();
+    syncIpadLayout();
+    return;
+  }
+  if (returnToList && tab?.isConnected) {
+    if (isMobileAppModeDesired()) {
+      mobileBbsShell?.holdOverlay?.(850, { forceShow: true });
+    }
+    if (tab.view?.getBbsState?.() === 'reading') {
+      connectionCtrl.sendDataToTab(tab.id, '\x1b[D');
+    }
+    mobileBbsShell?.scheduleSync?.();
+  } else {
+    mobileBbsShell?.scheduleSync?.();
+  }
+};
 articleReader.onOpenLiveChat = (article) => {
   const activeTab = tabManager.getActiveTab();
   if (activeTab) {
@@ -304,15 +415,18 @@ const bookmarksUI = new BookmarksUI({
     bmInputEnc: document.getElementById('bm-input-enc'),
     bmInputUser: document.getElementById('bm-input-user'),
     bmInputPass: document.getElementById('bm-input-pass'),
+    bmInputTotp: document.getElementById('bm-input-totp'),
     bmBtnAdd: document.getElementById('bm-btn-add'),
     btnResetDefaultBookmarks: document.getElementById('btn-reset-default-bookmarks'),
   },
+  iosVault,
   onConnect: (bm) => {
     const activeTab = tabManager.getActiveTab();
     if (activeTab?.isConnected) {
-      connectionCtrl.disconnect().then(() => connectionCtrl.connect(bm));
+      iosAutoReconnect?.recordManualDisconnect(activeTab.id);
+      connectionCtrl.disconnect().then(() => connectWithOptionalIosVault(bm));
     } else {
-      connectionCtrl.connect(bm);
+      connectWithOptionalIosVault(bm);
     }
   },
   onCloseModal: () => settingsUI.close(),
@@ -340,6 +454,7 @@ const settingsUI = new SettingsUI({
     settingCustomFont: document.getElementById('setting-custom-font'),
     settingAntiIdle: document.getElementById('setting-anti-idle'),
     settingAntiIdleInterval: document.getElementById('setting-anti-idle-interval'),
+    settingIosAutoReconnect: document.getElementById('setting-ios-auto-reconnect'),
     settingNotifyEnabled: document.getElementById('setting-notify-enabled'),
     settingNotifySound: document.getElementById('setting-notify-sound'),
     settingSmartDbcs: document.getElementById('setting-smart-dbcs'),
@@ -347,6 +462,9 @@ const settingsUI = new SettingsUI({
     settingFloatingNav: document.getElementById('setting-floating-nav'),
     settingWheelScroll: document.getElementById('setting-wheel-scroll'),
     settingMouseSideButton: document.getElementById('setting-mouse-side-button'),
+    settingTouchSwipeDirection: document.getElementById('setting-touch-swipe-direction'),
+    settingMobileAutoReader: document.getElementById('setting-mobile-auto-reader'),
+    settingMobileAppMode: document.getElementById('setting-mobile-app-mode'),
     settingAutoCopy: document.getElementById('setting-auto-copy'),
     settingImageUpload: document.getElementById('setting-image-upload'),
     settingImageHostProvider: document.getElementById('setting-image-host-provider'),
@@ -409,7 +527,7 @@ const settingsUI = new SettingsUI({
   },
 });
 
-if (!isTauri()) {
+if (!isTauri() || isIOS() || document.body.classList.contains('is-mobile')) {
   document.getElementById('setting-window-aspect-group')?.classList.add('hidden');
 }
 if (document.body.classList.contains('is-mobile')) {
@@ -431,6 +549,7 @@ function applyPinnedToolbarLayout(pinnedIds = settingsManager.settings.pinnedToo
     pinnedIds,
     tabBarActionsEl: tabBarActions,
     toolbarActionsEl: toolbarActions,
+    mobileFixedEndEl: mobileToolbarFixedEnd,
     collapseBtnEl: collapseToolbarBtn,
     statusIndicatorEl: statusIndicator,
     isMobile: document.body.classList.contains('is-mobile'),
@@ -463,23 +582,85 @@ try {
   initialFloatingNavCollapsed = localStorage.getItem('waterball_floating_nav_collapsed') === 'true';
 } catch (_) {}
 
+let currentIpadLayout = { mode: 'desktop', keyboardOpen: false, effectiveHeight: window.innerHeight, keyboardInset: 0 };
+let ipadBottomDock = null;
+let ipadLayoutRaf = null;
+let lastIpadBottomDockHeight = 0;
+
+function shouldAutoOpenArticleReader() {
+  return Boolean(
+    isMobileAppModeDesired() &&
+    settingsManager.settings.mobileAutoArticleReader !== false
+  );
+}
+
+let autoOpenReaderState = null;
+
+function cancelAutoOpenReader() {
+  if (autoOpenReaderState?.timer) {
+    clearTimeout(autoOpenReaderState.timer);
+  }
+  autoOpenReaderState = null;
+}
+
+function armAutoOpenReader(tab, { isMail = false, force = false } = {}) {
+  if (!tab?.id || (!force && !shouldAutoOpenArticleReader())) return;
+  cancelAutoOpenReader();
+  autoOpenReaderState = {
+    tabId: tab.id,
+    isMail: Boolean(isMail),
+    openedFromList: Boolean(isMobileAppModeDesired()),
+    expiresAt: Date.now() + 2600,
+    timer: null,
+  };
+  mobileBbsShell?.holdOverlay?.(900);
+}
+
+function checkAutoOpenReader(tab) {
+  const st = autoOpenReaderState;
+  if (!st || !tab || st.tabId !== tab.id) return;
+  if (Date.now() > st.expiresAt) {
+    cancelAutoOpenReader();
+    return;
+  }
+  if (!tab.isConnected || isAnyModalOpen()) return;
+  if (tab.view?.getBbsState?.() !== 'reading') return;
+  const screenLines = articleReader.getScreenLines(tab.buf);
+  if (!articleReader.isArticleScreen(screenLines)) return;
+  const isMail = Boolean(st.isMail);
+  const openedFromList = Boolean(st.openedFromList);
+  cancelAutoOpenReader();
+  void articleReader.open(tab, { openedFromList, isMail });
+}
+
+function sendNavDockAction(seq) {
+  const activeTab = tabManager.getActiveTab();
+  if (!activeTab || !activeTab.isConnected) {
+    showGlobalToast('尚未連線至 BBS');
+    return;
+  }
+  const st = activeTab.view?.getBbsState?.();
+  if ((seq === '\r' || seq === '\x1b[C') && (st === 'article-list' || st === 'mail-list')) {
+    armAutoOpenReader(activeTab, { isMail: st === 'mail-list' });
+  }
+  imagePreview.hideImmediate();
+  settingsManager.recordActivity();
+  connectionCtrl.sendData(seq);
+}
+
 const floatingNavDock = new FloatingNavDock({
   rootEl: document.getElementById('floating-nav-dock'),
   enabled: settingsManager.settings.floatingNavEnabled !== false,
   collapsed: initialFloatingNavCollapsed,
-  canFitWindow: isTauri(),
-  onSendAction: (seq) => {
-    const activeTab = tabManager.getActiveTab();
-    if (!activeTab || !activeTab.isConnected) {
-      showGlobalToast('尚未連線至 BBS');
-      return;
-    }
-    imagePreview.hideImmediate();
-    settingsManager.recordActivity();
-    connectionCtrl.sendData(seq);
-  },
+  canFitWindow: isTauri() && !isIOS(),
+  showKeyboardToggle: isTouchDevice() || isIOS(),
+  onSendAction: sendNavDockAction,
   onFitWindow: () => {
     void fitDesktopWindowToTerminal({ mode: 'shrink', notify: true });
+  },
+  onToggleKeyboard: () => {
+    imeCtrl.toggleSoftKeyboard();
+    scheduleIpadLayoutSync();
   },
   onFocusTerminal: (force) => imeCtrl.focusTerminal(force),
   onCollapsedChange: (collapsed) => {
@@ -490,8 +671,167 @@ const floatingNavDock = new FloatingNavDock({
   },
 });
 
+let landscapeBottomDockCollapsed = false;
+try {
+  landscapeBottomDockCollapsed = localStorage.getItem('waterball_landscape_dock_collapsed') === 'true';
+} catch (_) {}
+
+ipadBottomDock = null;
+
 let boardFilterBar = null;
+let mobileBbsShell = null;
+let mobileShellUserOverride = null; // null (auto) | 'app' | 'terminal'
 let isSavingTerminalArticle = false;
+const mobileShellToggleBtn = document.getElementById('mobile-shell-toggle-btn');
+const mobileEditorBarEl = document.getElementById('mobile-editor-bar');
+const mobileOtpBarEl = document.getElementById('mobile-otp-bar');
+const mobileOtpLabelEl = document.getElementById('mobile-otp-label');
+const mobileOtpPasteSubmitBtn = document.getElementById('mobile-otp-paste-submit-btn');
+const mobileOtpPasteOnlyBtn = document.getElementById('mobile-otp-paste-only-btn');
+const mobileOtpKbdBtn = document.getElementById('mobile-otp-kbd-btn');
+
+const mailComposer = null;
+const articleComposer = null;
+
+const MOBILE_EDITOR_SEQ_MAP = {
+  'ctrl-x': '\x18',
+  enter: '\r',
+  'ctrl-y': '\x19',
+  esc: '\x1b',
+};
+
+if (mobileEditorBarEl) {
+  mobileEditorBarEl.querySelectorAll('.mobile-editor-btn[data-action]').forEach((btn) => {
+    const preventSteal = (e) => { e.preventDefault?.(); };
+    btn.addEventListener('pointerdown', preventSteal);
+    btn.addEventListener('mousedown', preventSteal);
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation?.();
+      const seq = MOBILE_EDITOR_SEQ_MAP[btn.dataset.action];
+      if (seq) sendNavDockAction(seq);
+    });
+  });
+  document.getElementById('mobile-editor-kbd-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation?.();
+    imeCtrl.toggleSoftKeyboard();
+    scheduleIpadLayoutSync();
+  });
+}
+
+function syncMobileOtpBar() {
+  if (!mobileOtpBarEl) return false;
+  const isTouch = document.body.classList.contains('is-mobile');
+  const activeTab = tabManager.getActiveTab();
+  let match = null;
+  if (
+    isTouch &&
+    activeTab?.isConnected &&
+    activeTab?.buf &&
+    activeTab?.view &&
+    !isAnyModalOpen() &&
+    !mobileBbsShell?.isShowingOverlay?.()
+  ) {
+    const rows = Array.from({ length: activeTab.buf.rows }, (_, r) => activeTab.view.getRowText(r));
+    const bbsState = activeTab.view.getBbsState?.() || 'unknown';
+    match = null;
+  }
+  const show = Boolean(match);
+  mobileOtpBarEl.classList.toggle('hidden', !show);
+  if (show) {
+    if (mobileOtpLabelEl) {
+      const text = match.promptText.length > 36 ? `${match.promptText.slice(0, 35)}…` : match.promptText;
+      mobileOtpLabelEl.textContent = `🔐 ${text}`;
+    }
+    if (mobileOtpKbdBtn) {
+      mobileOtpKbdBtn.textContent = currentIpadLayout.keyboardOpen ? '⌨️ 收起' : '⌨️ 鍵盤';
+    }
+  }
+  return show;
+}
+
+if (mobileOtpBarEl) {
+  const preventSteal = (e) => { e.preventDefault?.(); };
+  [mobileOtpPasteSubmitBtn, mobileOtpPasteOnlyBtn].forEach((btn) => {
+    btn?.addEventListener('pointerdown', preventSteal);
+    btn?.addEventListener('mousedown', preventSteal);
+  });
+  mobileOtpPasteSubmitBtn?.addEventListener('click', (e) => {
+    e.stopPropagation?.();
+    void doPaste({ appendEnter: true, trimForOtp: true, bypassFocusGuard: true });
+  });
+  mobileOtpPasteOnlyBtn?.addEventListener('click', (e) => {
+    e.stopPropagation?.();
+    void doPaste({ appendEnter: false, trimForOtp: true, bypassFocusGuard: true });
+  });
+  mobileOtpKbdBtn?.addEventListener('click', (e) => {
+    e.stopPropagation?.();
+    imeCtrl.toggleSoftKeyboard();
+    scheduleIpadLayoutSync();
+  });
+}
+
+function syncMobileEditorBar() {
+  if (!mobileEditorBarEl) return;
+  const isTouch = document.body.classList.contains('is-mobile');
+  const activeTab = tabManager.getActiveTab();
+  const otpVisible = Boolean(mobileOtpBarEl && !mobileOtpBarEl.classList.contains('hidden'));
+  const show = Boolean(
+    isTouch &&
+    activeTab?.isConnected &&
+    !isAnyModalOpen() &&
+    !mobileBbsShell?.isShowingOverlay?.() &&
+    !otpVisible &&
+    (activeTab.view?.getBbsState?.() === 'compose' || currentIpadLayout.keyboardOpen)
+  );
+  mobileEditorBarEl.classList.toggle('hidden', !show);
+}
+
+function getTabStationAddress(tab = tabManager.getActiveTab()) {
+  if (tab?.isConnected && tab?.address) return tab.address;
+  const inputVal = addressInput?.value?.trim();
+  return inputVal || tab?.address || getDefaultAddress();
+}
+
+function getActiveSiteCapabilities(tab = tabManager.getActiveTab()) {
+  return getSiteCapabilities(getTabStationAddress(tab));
+}
+
+function syncStationCapabilities(tab = tabManager.getActiveTab()) {
+  const caps = getActiveSiteCapabilities(tab);
+  document.body.dataset.station = caps.station;
+  applyStationToolbarVisibility(caps);
+  syncMobileShellToggleBtn();
+  if (!caps.appMode) {
+    cancelAutoOpenReader();
+    mobileBbsShell?.clearHold?.();
+    mobileBbsShell?.sync?.();
+  }
+  ipadBottomDock?.sync?.();
+  boardFilterBar?.sync?.();
+  return caps;
+}
+
+function isMobileAppModeDesired() {
+  if (!document.body.classList.contains('is-mobile') || tabManager.isSplit) return false;
+  if (!getActiveSiteCapabilities().appMode) return false;
+  if (mobileShellUserOverride === 'terminal') return false;
+  if (mobileShellUserOverride === 'app') return true;
+  return Boolean(
+    settingsManager.settings.mobileAppMode !== false &&
+    Math.min(window.innerWidth, window.innerHeight) <= 520
+  );
+}
+
+function syncMobileShellToggleBtn() {
+  if (!mobileShellToggleBtn) return;
+  const appOn = isMobileAppModeDesired();
+  const icon = mobileShellToggleBtn.querySelector('.tb-icon');
+  const label = mobileShellToggleBtn.querySelector('.tb-label');
+  if (icon) icon.textContent = appOn ? '🖥️' : '📱';
+  if (label) label.textContent = appOn ? '終端' : 'App';
+  mobileShellToggleBtn.title = appOn ? '切換為原始終端機畫面' : '切換為 App 卡片模式';
+  mobileShellToggleBtn.setAttribute('aria-pressed', appOn ? 'true' : 'false');
+}
 
 async function saveCurrentTerminalArticle(targetTab = tabManager.getActiveTab()) {
   if (articleReader.isOpen && articleReader.currentArticle) {
@@ -620,18 +960,78 @@ document.getElementById('saved-articles-btn')?.addEventListener('click', () => {
 boardFilterBar = new BoardFilterBar({
   barEl: document.getElementById('board-filter-bar'),
   getActiveTab: () => tabManager.getActiveTab(),
-  getLayoutState: () => ({
-    isSplit: Boolean(tabManager.isSplit),
-    isMobile: document.body.classList.contains('is-mobile'),
-    containerEl: terminalContainer,
-    canvasEl: tabManager.getActiveTab()?.view?.canvas || null,
-  }),
+  getLayoutState: () => {
+    const shellActive = Boolean(mobileBbsShell?.isShowingOverlay?.());
+    return {
+      isSplit: Boolean(tabManager.isSplit),
+      isMobile: document.body.classList.contains('is-mobile'),
+      allowOnTouch: shellActive || currentIpadLayout.mode === 'landscape' || currentIpadLayout.mode === 'portrait',
+      allowBoardFilter: getActiveSiteCapabilities().boardFilter,
+      dockPlacement: shellActive
+        ? 'landscape-popover'
+        : (currentIpadLayout.mode === 'portrait'
+          ? 'portrait-slot'
+          : (currentIpadLayout.mode === 'landscape' ? 'landscape-popover' : 'side')),
+      slotEl: shellActive ? null : (ipadBottomDock?.contextRowEl || null),
+      containerEl: terminalContainer,
+      canvasEl: tabManager.getActiveTab()?.view?.canvas || null,
+    };
+  },
   connectionCtrl,
   onShowToast: showGlobalToast,
   onFocusTerminal: (force) => imeCtrl.focusTerminal(force),
+  onStateChange: () => {
+    ipadBottomDock?.sync();
+    mobileBbsShell?.sync();
+  },
 });
+
+mobileBbsShell = null;
+
+mobileShellToggleBtn?.addEventListener('click', () => {
+  const nextApp = !isMobileAppModeDesired();
+  mobileShellUserOverride = nextApp ? 'app' : 'terminal';
+  syncMobileShellToggleBtn();
+  if (nextApp) {
+    const activeTab = tabManager.getActiveTab();
+    if (
+      activeTab?.isConnected &&
+      activeTab.view?.getBbsState?.() === 'reading' &&
+      !articleReader?.isOpen &&
+      articleReader.isArticleScreen(articleReader.getScreenLines(activeTab.buf))
+    ) {
+      void articleReader.open(activeTab, {
+        openedFromList: true,
+        isMail: Boolean(activeTab._lastReaderIsMail),
+      });
+      return;
+    }
+  }
+  if (!nextApp) {
+    mobileBbsShell?.clearHold?.();
+  }
+  mobileBbsShell?.sync();
+  syncIpadLayout();
+  showGlobalToast(nextApp ? '📱 已切換至 App 卡片模式' : '🖥️ 已切換至原始終端畫面');
+});
+
+blacklistManager.onChange(() => {
+  mobileBbsShell?.scheduleSync?.();
+});
+
+const prevOnSettingsChange = settingsManager.onSettingsChange;
+settingsManager.onSettingsChange = (nextSettings) => {
+  prevOnSettingsChange?.(nextSettings);
+  syncMobileShellToggleBtn();
+  mobileBbsShell?.sync();
+  syncIpadLayout();
+};
+
+syncMobileShellToggleBtn();
 connectionCtrl.onUserTerminalInput = (tabId, data) => {
   boardFilterBar?.handleUserTerminalInput?.(tabId, data);
+  const tab = tabManager.getTabById(tabId);
+  iosAutoReconnect?.recordTerminalInput(tabId, data, getTabScreenText(tab), tab?.view?.getBbsState?.());
 };
 
 function syncFloatingNavDock() {
@@ -639,12 +1039,107 @@ function syncFloatingNavDock() {
   floatingNavDock.update({
     isSplit: Boolean(tabManager.isSplit),
     isMobile: document.body.classList.contains('is-mobile'),
+    allowOnTouch: false,
     isConnected: Boolean(activeTab?.isConnected),
     containerEl: terminalContainer,
     canvasEl: activeTab?.view?.canvas || null,
   });
   boardFilterBar?.sync();
+  ipadBottomDock?.sync();
 }
+
+function syncIpadLayout() {
+  const isTouch = document.body.classList.contains('is-mobile');
+  const prevMode = currentIpadLayout.mode;
+  const prevKbOpen = currentIpadLayout.keyboardOpen;
+  currentIpadLayout = { mode: 'desktop', keyboardOpen: false, effectiveHeight: window.innerHeight, keyboardInset: 0 };
+
+  document.body.classList.toggle('ipad-portrait', currentIpadLayout.mode === 'portrait');
+  document.body.classList.toggle('ipad-landscape', currentIpadLayout.mode === 'landscape');
+  document.body.classList.toggle('ipad-keyboard-open', currentIpadLayout.keyboardOpen);
+
+  if (isTouch && currentIpadLayout.keyboardOpen) {
+    const vvTop = Math.max(0, Math.round(window.visualViewport?.offsetTop || 0));
+    document.documentElement.style.setProperty('--ipad-vv-top', `${vvTop}px`);
+    document.documentElement.style.setProperty('--ipad-vv-height', `${currentIpadLayout.effectiveHeight}px`);
+    document.documentElement.style.setProperty('--ipad-kb-inset', `${currentIpadLayout.keyboardInset}px`);
+  } else {
+    document.documentElement.style.removeProperty('--ipad-vv-top');
+    document.documentElement.style.removeProperty('--ipad-vv-height');
+    document.documentElement.style.removeProperty('--ipad-kb-inset');
+    if (isTouch && prevKbOpen && (window.scrollY !== 0 || (window.visualViewport?.offsetTop || 0) !== 0)) {
+      window.scrollTo(0, 0);
+    }
+  }
+  if (!isTouch) {
+    document.documentElement.style.removeProperty('--ipad-bottom-dock-height');
+  }
+
+  syncMobileShellToggleBtn();
+  mobileBbsShell?.sync();
+  ipadBottomDock?.sync();
+  syncMobileOtpBar();
+  syncMobileEditorBar();
+  const bottomDockEl = document.getElementById('ipad-bottom-dock');
+  const shellFooterH = mobileBbsShell?.isShowingOverlay?.()
+    ? (mobileBbsShell.getFooterHeight?.() || 0)
+    : 0;
+  const dockHeight = shellFooterH > 0
+    ? shellFooterH
+    : ((bottomDockEl && !bottomDockEl.classList.contains('hidden'))
+      ? Math.round(bottomDockEl.offsetHeight || 0)
+      : 0);
+  if (isTouch) {
+    document.documentElement.style.setProperty('--ipad-bottom-dock-height', `${dockHeight}px`);
+  }
+
+  const layoutChanged = prevMode !== currentIpadLayout.mode
+    || prevKbOpen !== currentIpadLayout.keyboardOpen
+    || lastIpadBottomDockHeight !== dockHeight;
+  lastIpadBottomDockHeight = dockHeight;
+
+  updateToolbarMode();
+  syncFloatingNavDock();
+  boardFilterBar?.updatePosition({ animate: false });
+  if (layoutChanged) {
+    if (tabManager.isSplit) {
+      for (const id of tabManager.splitTabIds || []) {
+        const t = tabManager.getTabById(id);
+        if (t?.view) t.view.resize();
+      }
+    } else {
+      tabManager.getActiveTab()?.view?.resize();
+    }
+    syncFloatingNavDock();
+    boardFilterBar?.updatePosition({ animate: false });
+  }
+}
+
+function scheduleIpadLayoutSync() {
+  if (ipadLayoutRaf !== null) return;
+  ipadLayoutRaf = requestAnimationFrame(() => {
+    ipadLayoutRaf = null;
+    syncIpadLayout();
+  });
+}
+
+const mobileAddressCollapseBtn = document.getElementById('mobile-address-collapse-btn');
+let lastToolbarTabId = null;
+
+function syncMobileConnectedToolbarState(tab, { tabSwitched = false } = {}) {
+  const isConnected = tab?.status === 'connected';
+  document.body.classList.toggle('is-tab-connected', isConnected);
+  if (!isConnected || tabSwitched) {
+    document.body.classList.remove('mobile-address-expanded');
+  }
+}
+
+mobileAddressCollapseBtn?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  document.body.classList.remove('mobile-address-expanded');
+  updateToolbarMode();
+  tabManager.getActiveTab()?.view?.resize?.();
+});
 
 quickConnectUI = new QuickConnectUI({
   pillEl: document.getElementById('collapsed-connect-pill'),
@@ -652,6 +1147,9 @@ quickConnectUI = new QuickConnectUI({
   dotEl: document.getElementById('collapsed-connect-dot'),
   labelEl: document.getElementById('collapsed-connect-label'),
   menuBtnEl: document.getElementById('collapsed-connect-menu-btn'),
+  mobilePillEl: document.getElementById('mobile-connect-pill'),
+  mobileDotEl: document.getElementById('mobile-connect-dot'),
+  mobileLabelEl: document.getElementById('mobile-connect-label'),
   popoverEl: document.getElementById('quick-connect-popover'),
   welcomeBarEl: document.getElementById('welcome-connect-bar'),
   welcomeSelectEl: document.getElementById('welcome-connect-select'),
@@ -674,9 +1172,10 @@ quickConnectUI = new QuickConnectUI({
   },
   onConnect: () => {
     imeCtrl.focusTerminal(true);
-    connectionCtrl.connect();
+    connectWithOptionalIosVault(null);
   },
   onDisconnect: () => {
+    iosAutoReconnect?.recordManualDisconnect(tabManager.getActiveTab()?.id);
     connectionCtrl.disconnect();
   },
   onSelectBookmark: (bm, { connect = false } = {}) => {
@@ -690,16 +1189,29 @@ quickConnectUI = new QuickConnectUI({
       activeTab.bookmarkName = bm.name || null;
     }
     quickConnectUI?.sync();
+    syncStationCapabilities(activeTab);
     updateToolbarMode();
     if (connect) {
       if (activeTab?.isConnected) {
-        connectionCtrl.disconnect().then(() => connectionCtrl.connect(bm));
+        iosAutoReconnect?.recordManualDisconnect(activeTab.id);
+        connectionCtrl.disconnect().then(() => connectWithOptionalIosVault(bm));
       } else {
-        connectionCtrl.connect(bm);
+        connectWithOptionalIosVault(bm);
       }
     }
   },
   onExpandAndFocusAddress: () => {
+    if (document.body.classList.contains('is-mobile')) {
+      document.body.classList.add('mobile-address-expanded');
+      updateToolbarMode();
+      if (addressInput && !addressInput.disabled) {
+        addressInput.focus();
+        addressInput.select?.();
+      } else {
+        bookmarksSelect?.focus?.();
+      }
+      return;
+    }
     setToolbarCollapsed(false, { focusTerminal: false });
     if (addressInput) {
       addressInput.focus();
@@ -715,7 +1227,11 @@ addressInput?.addEventListener('input', () => {
     activeTab.bookmarkName = null;
   }
   quickConnectUI?.sync();
+  syncStationCapabilities(activeTab);
   updateToolbarMode();
+});
+addressInput?.addEventListener('change', () => {
+  syncStationCapabilities();
 });
 
 updateMouseBrowsingButton(settingsManager.settings.mouseBrowsingEnabled !== false);
@@ -750,6 +1266,16 @@ const contextMenuCtrl = new ContextMenuController({
   },
   onAiSummary: (tab) => {
     openArticleWithAiSummary(tab);
+  },
+  onPaste: () => {
+    void doPaste({ bypassFocusGuard: true });
+  },
+  getSiteCapabilities: (tab) => getActiveSiteCapabilities(tab),
+  onPasteAndEnter: () => {
+    void doPaste({ appendEnter: true, trimForOtp: true, bypassFocusGuard: true });
+  },
+  onSendEnter: () => {
+    sendNavDockAction('\r');
   },
 });
 
@@ -818,20 +1344,31 @@ userTagsManager.addListener(() => {
 
 // Tab Manager Event Hooks
 tabManager.onTabBarRender = () => {
+  syncStationCapabilities();
   updateToolbarMode();
 };
 
 tabManager.onActiveTabChange = (activeTab) => {
   if (!activeTab) return;
+  if (iosAutoReconnect?.pendingPrompt && iosAutoReconnect.pendingPrompt.tabId !== activeTab.id) {
+    iosAutoReconnect.dismissPendingReconnect();
+  }
   imagePreview.hideImmediate();
   userTagsUI.hideTooltip();
   searchWidget.close();
   if (addressInput) addressInput.value = activeTab.address;
   if (encodingSelect) encodingSelect.value = activeTab.encoding;
   connectionCtrl.updateToolbarConnectionState(activeTab.status);
+  const tabSwitched = lastToolbarTabId !== null && lastToolbarTabId !== activeTab.id;
+  lastToolbarTabId = activeTab.id;
+  syncMobileConnectedToolbarState(activeTab, { tabSwitched });
+  syncStationCapabilities(activeTab);
   quickConnectUI.sync();
   updateToolbarMode();
   syncFloatingNavDock();
+  mobileBbsShell?.scheduleSync?.();
+  syncMobileOtpBar();
+  syncMobileEditorBar();
 };
 
 tabManager.onTabCloseRequest = (closingTab) => {
@@ -900,6 +1437,8 @@ function isAnyModalOpen() {
     userTagsUI?.isOpen() ||
     articleMonitorUI?.isOpen() ||
     tabManager?.isTabSwitcherOpen?.() ||
+    mailComposer?.isOpen ||
+    articleComposer?.isOpen ||
     articleReader?.isOpen ||
     liveChatModal?.isOpen
   );
@@ -946,10 +1485,13 @@ window.addEventListener('mouseup', (e) => handleWindowSideButton(e, true));
 tabManager.onArticleClick = (row, tab) => {
   imagePreview.hideImmediate();
   settingsManager.recordActivity();
-  if (!tab || !tab.isConnected || !tab.view.isPttArticleListScreen()) return;
+  if (!tab || !tab.isConnected) return;
+  const st = tab.view.getBbsState();
+  if (st !== 'article-list' && st !== 'mail-list') return;
 
+  armAutoOpenReader(tab, { isMail: st === 'mail-list' });
   // Keep PCManX's conservative list behaviour: move from the terminal cursor
-  // to the clicked row, then submit the selected article.
+  // to the clicked row, then submit the selected article/mail.
   const distance = row - tab.buf.cur_y;
   const arrow = distance >= 0 ? '\x1bOB' : '\x1bOA';
   const move = arrow.repeat(Math.abs(distance));
@@ -995,10 +1537,99 @@ tabManager.onContextMenu = (info, tab) => {
   contextMenuCtrl.show(info, tab);
 };
 
+let touchGestureBadgeTimer = null;
+function showTouchGestureBadge(text) {
+  let badge = document.getElementById('touch-gesture-badge');
+  if (!badge) {
+    badge = document.createElement('div');
+    badge.id = 'touch-gesture-badge';
+    badge.className = 'touch-gesture-badge hidden';
+    badge.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(badge);
+  }
+  badge.textContent = text;
+  badge.classList.remove('hidden');
+  badge.classList.add('is-visible');
+  if (touchGestureBadgeTimer) clearTimeout(touchGestureBadgeTimer);
+  touchGestureBadgeTimer = setTimeout(() => {
+    badge.classList.remove('is-visible');
+    badge.classList.add('hidden');
+    touchGestureBadgeTimer = null;
+  }, 450);
+}
+
+tabManager.canTouchSwipe = (tab) => Boolean(
+  tab?.isConnected &&
+  !isAnyModalOpen() &&
+  !imeCtrl.isComposing &&
+  tab.view?.getBbsState?.() !== 'compose'
+);
+
+tabManager.getTouchSwipeMode = () => settingsManager.settings.touchSwipeDirection || 'arrow';
+
+tabManager.onTouchSwipe = (dir, _action, tab) => {
+  if (!tab?.isConnected) return;
+  const action = null;
+  if (!action?.seq) return;
+  if (action.id === 'enter' && tab.view?.getBbsState?.() === 'article-list') {
+    armAutoOpenReader(tab);
+  }
+  imagePreview.hideImmediate();
+  settingsManager.recordActivity();
+  connectionCtrl.sendDataToTab(tab.id, action.seq);
+  showTouchGestureBadge(action.badge);
+};
+
+tabManager.onTouchVerticalScroll = (_dir, action, tab) => {
+  if (!tab?.isConnected || !action?.seq) return;
+  imagePreview.hideImmediate();
+  settingsManager.recordActivity();
+  connectionCtrl.sendDataToTab(tab.id, action.seq);
+  showTouchGestureBadge(action.badge);
+};
+
+tabManager.onTwoFingerSwipe = (dir) => {
+  if (isAnyModalOpen() || tabManager.tabs.length <= 1) return;
+  imagePreview.hideImmediate();
+  const swipeMode = settingsManager.settings.touchSwipeDirection || 'arrow';
+  const goNext = swipeMode === 'natural' ? dir === 'left' : dir === 'right';
+  if (goNext) {
+    tabManager.switchToNextTab();
+    showTouchGestureBadge('📑 下一個分頁');
+  } else {
+    tabManager.switchToPrevTab();
+    showTouchGestureBadge('📑 上一個分頁');
+  }
+};
+
+tabManager.onBlankTap = ({ state }, tab) => {
+  if (!document.body.classList.contains('is-mobile')) return;
+  if (tab?.isConnected && (state === 'compose' || state === 'unknown')) {
+    imeCtrl.focusTerminal(true, { allowSoftKeyboard: true });
+  }
+};
+
+const blankAreaTouchGestures = null;
+
 tabManager.onTabData = (tab) => {
   picketReportModal.handleTabData?.(tab);
+  iosAutoReconnect?.onTabData(tab);
+  if (tab && tab.view?.getBbsState?.() !== 'reading') {
+    tab._lastReaderIsMail = false;
+  }
   if (tab === tabManager.getActiveTab()) {
     boardFilterBar?.scheduleSync?.();
+    ipadBottomDock?.scheduleSync?.();
+    mobileBbsShell?.scheduleSync?.();
+    syncMobileOtpBar();
+    syncMobileEditorBar();
+  }
+  if (autoOpenReaderState && autoOpenReaderState.tabId === tab?.id) {
+    if (autoOpenReaderState.timer) clearTimeout(autoOpenReaderState.timer);
+    autoOpenReaderState.timer = setTimeout(() => {
+      if (autoOpenReaderState) autoOpenReaderState.timer = null;
+      checkAutoOpenReader(tab);
+    }, 35);
   }
 };
 
@@ -1036,7 +1667,10 @@ function applyPlatformShortcutTooltips() {
 }
 applyPlatformShortcutTooltips();
 applyPinnedToolbarLayout();
-syncFloatingNavDock();
+syncIpadLayout();
+lastToolbarTabId = tabManager.getActiveTab()?.id || null;
+syncMobileConnectedToolbarState(tabManager.getActiveTab());
+syncStationCapabilities(tabManager.getActiveTab());
 quickConnectUI.sync();
 updateToolbarMode();
 
@@ -1090,7 +1724,7 @@ let ignoreAutoFitUntil = 0;
 let lastViewportSize = { width: window.innerWidth, height: window.innerHeight };
 
 async function fitDesktopWindowToTerminal({ mode = 'shrink', notify = false } = {}) {
-  if (!isTauri()) return false;
+  if (!isTauri() || isIOS() || document.body.classList.contains('is-mobile')) return false;
   if (tabManager.isSplit) {
     if (notify) showGlobalToast('雙分割畫面模式不適用單一終端機比例貼合');
     return false;
@@ -1149,7 +1783,7 @@ async function fitDesktopWindowToTerminal({ mode = 'shrink', notify = false } = 
 }
 
 terminalContainer?.addEventListener('dblclick', (e) => {
-  if (!isTauri() || tabManager.isSplit || isAnyModalOpen()) return;
+  if (!isTauri() || isIOS() || document.body.classList.contains('is-mobile') || tabManager.isSplit || isAnyModalOpen()) return;
   const canvas = tabManager.getActiveTab()?.view?.canvas;
   if (canvas && (e.target === canvas || canvas.contains?.(e.target))) return;
   void fitDesktopWindowToTerminal({ mode: 'shrink', notify: true });
@@ -1173,6 +1807,7 @@ resizeObserver.observe(terminalContainer);
 
 window.addEventListener('resize', () => {
   quickConnectUI.closePopover();
+  scheduleIpadLayoutSync();
   updateToolbarMode();
   resizeActiveTerminals();
   persistWindowState();
@@ -1198,6 +1833,30 @@ window.addEventListener('beforeunload', () => {
   persistWindowState(true);
 });
 
+window.addEventListener('orientationchange', scheduleIpadLayoutSync);
+window.visualViewport?.addEventListener('resize', scheduleIpadLayoutSync);
+window.visualViewport?.addEventListener('scroll', scheduleIpadLayoutSync);
+document.addEventListener('focusin', (e) => {
+  if (!document.body.classList.contains('is-mobile')) return;
+  const tag = e.target?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+    scheduleIpadLayoutSync();
+  }
+});
+document.addEventListener('focusout', (e) => {
+  if (!document.body.classList.contains('is-mobile')) return;
+  const tag = e.target?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+    scheduleIpadLayoutSync();
+    setTimeout(() => {
+      if (window.scrollY !== 0) window.scrollTo(0, 0);
+      scheduleIpadLayoutSync();
+    }, 80);
+  }
+});
+imeInput?.addEventListener('focus', scheduleIpadLayoutSync);
+imeInput?.addEventListener('blur', scheduleIpadLayoutSync);
+
 // Auto-Login status callbacks
 autoLoginManager.onStatusChange = (tabId, msg) => {
   const activeTab = tabManager.getActiveTab();
@@ -1208,9 +1867,14 @@ autoLoginManager.onStatusChange = (tabId, msg) => {
       else statusText.textContent = '未連線';
     }, 2500);
   }
+  if (!autoLoginManager.hasActiveSession(tabId)) {
+    const tab = tabManager.getTabById(tabId);
+    if (tab) iosAutoReconnect?.onTabData(tab);
+  }
 };
 
 autoLoginManager.onLoginError = (tabId, errorMsg) => {
+  iosAutoReconnect?.onLoginError(tabId);
   showGlobalToast(`⚠️ ${errorMsg}`, 6000);
 };
 
@@ -1224,7 +1888,7 @@ exportBtn?.addEventListener('click', () => {
 paletteBtn?.addEventListener('click', () => paletteWidget.toggle());
 articleReaderBtn?.addEventListener('click', () => {
   const activeTab = tabManager.getActiveTab();
-  if (activeTab) articleReader.open(activeTab);
+  if (activeTab) articleReader.open(activeTab, { isMail: Boolean(activeTab._lastReaderIsMail) });
 });
 liveChatBtn?.addEventListener('click', () => {
   const activeTab = tabManager.getActiveTab();
@@ -1423,11 +2087,12 @@ async function uploadClipboardImage(imageBlob, { signal } = {}) {
 
 // The transaction captures the original tab/session and owns the lock before
 // clipboard reads or uploads begin. Its normal ACK/recovery path owns sending.
-async function pasteTerminalClipboard(input) {
+async function pasteTerminalClipboard(input, { successMessage = '✅ 貼上完成' } = {}) {
   const result = await terminalPaste.paste(input);
   if (result.status === 'busy') showGlobalToast('上一筆貼上尚未完成');
   else if (result.status === 'disconnected') showGlobalToast('尚未連線，未貼上');
-  else if (result.status === 'sent') showGlobalToast('✅ 貼上完成', 3000);
+  else if (result.status === 'empty') showGlobalToast('剪貼簿目前沒有文字');
+  else if (result.status === 'sent') showGlobalToast(successMessage, 3000);
   return result;
 }
 
@@ -1461,10 +2126,20 @@ async function handleImageUploadAndInsert(imageBlob, targetEl) {
   }
 }
 
-async function doPaste() {
+async function doPaste({ appendEnter = false, trimForOtp = false, bypassFocusGuard = false } = {}) {
   const activeEl = document.activeElement;
-  if (isInteractiveInputElement(activeEl, imeInput) || isAnyModalOpen()) return;
+  if (!bypassFocusGuard && (isInteractiveInputElement(activeEl, imeInput) || isAnyModalOpen())) return;
   await pasteTerminalClipboard(async ({ signal }) => {
+    if (appendEnter || trimForOtp) {
+      if (signal.aborted) return '';
+      const rawText = await readClipboardText();
+      if (signal.aborted) return '';
+      const prepared = trimForOtp
+        ? String(rawText || '').trim()
+        : String(rawText || '').replace(/[\r\n]+$/, '');
+      if (!prepared) return '';
+      return appendEnter ? `${prepared}\r` : prepared;
+    }
     // Native text paste keeps the existing single read fast path. Some native
     // backends reject readText for image-only clipboards, so probe images then.
     let textError;
@@ -1482,7 +2157,7 @@ async function doPaste() {
     if (imageBlob) return await uploadClipboardImage(imageBlob, { signal });
     if (textError) throw textError;
     return '';
-  });
+  }, { successMessage: appendEnter ? '✅ 已貼上並送出' : '✅ 貼上完成' });
 }
 
 // Snapshot event data and cancel native insertion synchronously. Browser paste
@@ -1575,14 +2250,17 @@ window.addEventListener('keydown', (e) => {
       if (exportModal?.isOpen) { exportModal.close(); e.preventDefault(); return; }
       if (paletteWidget?.isOpen) { paletteWidget.close(); e.preventDefault(); return; }
       if (userTagsUI?.isOpen()) { userTagsUI.closeModal(); e.preventDefault(); return; }
-      if (articleReader?.isOpen) { articleReader.close(); e.preventDefault(); return; }
-      if (liveChatModal?.isOpen) { liveChatModal.close(); e.preventDefault(); return; }
-      if (settingsUI?.isOpen()) { settingsUI.close(); e.preventDefault(); return; }
       if (pushHelper?.isOpen) {
         if (pushHelper.isPushing) pushHelper.abort(); else pushHelper.close();
         e.preventDefault();
         return;
       }
+      if (mailComposer?.isOpen) { mailComposer.requestClose(); e.preventDefault(); return; }
+      if (articleComposer?.isOpen) { articleComposer.requestClose(); e.preventDefault(); return; }
+      if (articleReader?.isOpen) { articleReader.close(); e.preventDefault(); return; }
+      if (liveChatModal?.isOpen) { liveChatModal.close(); e.preventDefault(); return; }
+      if (iosReconnectModalEl && !iosReconnectModalEl.classList.contains('hidden')) { iosAutoReconnect?.dismissPendingReconnect(); e.preventDefault(); return; }
+      if (settingsUI?.isOpen()) { settingsUI.close(); e.preventDefault(); return; }
       if (savedArticlesUI?.isOpen()) {
     if (e.key === 'Escape') {
       savedArticlesUI.close();
@@ -1644,6 +2322,14 @@ window.addEventListener('keydown', (e) => {
   if (paletteWidget?.isOpen) {
     if (e.key === 'Escape') {
       paletteWidget.close();
+      e.preventDefault();
+    }
+    return;
+  }
+
+  if (iosReconnectModalEl && !iosReconnectModalEl.classList.contains('hidden')) {
+    if (e.key === 'Escape') {
+      iosAutoReconnect?.dismissPendingReconnect();
       e.preventDefault();
     }
     return;
@@ -1755,7 +2441,10 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
+  const siteCaps = getActiveSiteCapabilities();
+
   if (matchShortcut('article_monitor', e, env)) {
+    if (!siteCaps.articleMonitor) return;
     e.preventDefault();
     if (articleMonitorUI.isOpen()) {
       articleMonitorUI.close();
@@ -1778,18 +2467,21 @@ window.addEventListener('keydown', (e) => {
   }
 
   if (matchShortcut('board_switcher', e, env)) {
+    if (!siteCaps.boardSwitcher) return;
     e.preventDefault();
     boardSwitcherWidget.open();
     return;
   }
 
   if (matchShortcut('aid_jump', e, env)) {
+    if (!siteCaps.aidJump) return;
     e.preventDefault();
     aidJumpModal.open();
     return;
   }
 
   if (matchShortcut('picket_report', e, env)) {
+    if (!siteCaps.picketReport) return;
     e.preventDefault();
     picketReportModal.open();
     return;
@@ -1837,15 +2529,17 @@ window.addEventListener('keydown', (e) => {
   }
 
   if (matchShortcut('article_reader', e, env)) {
+    if (!siteCaps.articleReader) return;
     e.preventDefault();
     const activeTab = tabManager.getActiveTab();
     if (activeTab) {
-      articleReader.open(activeTab);
+      articleReader.open(activeTab, { isMail: Boolean(activeTab._lastReaderIsMail) });
     }
     return;
   }
 
   if (matchShortcut('live_chat', e, env)) {
+    if (!siteCaps.liveChat) return;
     e.preventDefault();
     const activeTab = tabManager.getActiveTab();
     if (activeTab) {
@@ -1928,13 +2622,16 @@ window.addEventListener('keydown', (e) => {
     !e.target?.closest?.('button, a, select, input, textarea')
   ) {
     e.preventDefault();
-    connectionCtrl.connect();
+    connectWithOptionalIosVault(null);
     return;
   }
   if (!activeTab || !activeTab.isConnected) return;
 
-  // Make sure terminal textarea has focus
-  imeCtrl.focusTerminal(true);
+  const isTouchLayout = document.body.classList.contains('is-mobile');
+  const wasImeFocused = document.activeElement === imeInput;
+  if (!isTouchLayout) {
+    imeCtrl.focusTerminal(true);
+  }
 
   const view = activeTab.view;
   const buf = activeTab.buf;
@@ -1970,6 +2667,10 @@ window.addEventListener('keydown', (e) => {
     isCurCharDBCSLead: buf ? buf.isCurCharDBCSLead() : false,
   });
 
+  if (isTouchLayout && !handled && !isPaste) {
+    imeCtrl.focusTerminal(true, { allowSoftKeyboard: true });
+  }
+
   if (isPaste) {
     // Web/extension needs the browser's native paste event and its snapshot.
     if (!isTauri()) return;
@@ -1985,6 +2686,10 @@ window.addEventListener('keydown', (e) => {
     connectionCtrl.sendData(seq, { sourceKey: e.code, isRepeat: e.repeat });
   } else if (handled) {
     e.preventDefault();
+  } else if (!wasImeFocused && e.key && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    imeInput.value = '';
+    connectionCtrl.sendData(e.key, { sourceKey: e.code, isRepeat: e.repeat });
   }
 });
 

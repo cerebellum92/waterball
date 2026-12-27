@@ -1,6 +1,6 @@
-# 💧 Waterball (水球)
+# 💧 Waterball (水球) — PTT / BBS 連線客戶端
 
-> 新世代跨平台 BBS 終端連線客戶端 (macOS / Windows / Linux / Chromebook)  
+> 新世代跨平台 PTT / BBS 終端連線客戶端 (macOS / Windows / Linux / Chromebook)  
 > 基於 **Tauri 2 + Rust + 現代 HTML5 Canvas** 打造，輕量、極速、無損高畫質。
 
 ![Waterball](https://img.shields.io/badge/License-GPL%20v3-blue.svg)

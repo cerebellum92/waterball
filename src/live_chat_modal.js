@@ -4,9 +4,9 @@
 import { ArticleParser } from './article_reader.js';
 import { blacklistManager } from './blacklist.js';
 import { userTagsManager, TAG_COLORS } from './user_tags.js';
-import { isTauri, setAlwaysOnTop } from './platform.js';
+import { isTauri, setAlwaysOnTop, openExternalUrl } from './platform.js';
 import { filenameToAid, aidToFilename, detectCurrentBoard, boardFromHeaderLine, parseAidInput } from './aid_helper.js';
-import { imagePreview, isImageUrl, parseYoutubeUrl } from './image_preview.js';
+import { imagePreview, isImageUrl, normalizeImageUrl, getProxiedImageUrl, parseYoutubeUrl } from './image_preview.js';
 import {
   liveChatHistoryStore,
   buildArticleHistoryKey,
@@ -64,6 +64,7 @@ export class LiveChatModal {
     this.pushes = [];
     this.seenSignatures = new Set();
     this.revealedBlacklistFloors = new Set();
+    this.expandedInlineImages = new Map();
     this.filteredCount = 0;
     this.isPinned = false;
     this.isCrawlingHistory = false;
@@ -507,6 +508,12 @@ export class LiveChatModal {
     if (!tab || !tab.buf) return;
     this.tab = tab;
     this.isOpen = true;
+    const toReaderBtn = this.modalEl?.querySelector?.('#live-chat-to-reader-btn');
+    if (toReaderBtn) {
+      const appMode = Boolean(this.isAppMode?.());
+      toReaderBtn.textContent = appMode ? '📖 回文章' : '📖 好讀版';
+      toReaderBtn.title = appMode ? '返回文章內容' : '切換至圖文好讀版';
+    }
     this.unreadCount = 0;
     this.autoScroll = true;
     this.pushes = [];
@@ -636,6 +643,7 @@ export class LiveChatModal {
     this._filterQueryGeneration = 0;
     this.historyBarEl = null;
     this._suppressScrollCheck = false;
+    this.expandedInlineImages?.clear?.();
     this.stopPolling();
     this.clearMediaPreviewsAndMiniPlayer();
     this._didInitialScrollToBottom = false;
@@ -694,6 +702,13 @@ export class LiveChatModal {
   }
 
   setArticle(article, { replace = false } = {}) {
+    const prevKey = `${this.targetBoard || ''}:${this.targetAid || ''}`;
+    const nextBoard = (article?.board && article.board !== 'BBS') ? article.board : this.targetBoard;
+    const nextAid = article?.aid || (article?.articleId ? filenameToAid(article.articleId) : this.targetAid);
+    const nextKey = `${nextBoard || ''}:${nextAid || ''}`;
+    if (prevKey !== ':' && nextKey !== ':' && prevKey !== nextKey) {
+      this.expandedInlineImages?.clear?.();
+    }
     if (replace) {
       this.pushes = [];
       this.seenSignatures.clear();
@@ -1180,7 +1195,12 @@ export class LiveChatModal {
       return 'native_live';
     }
 
-    if (/可多行.*TAB|按\s*TAB\s*加行|Backspace\s*刪空行|取消評分|評分明細|不喜歡\s*[（(]噓[）)]|編輯\s*[:：]\s*\[1\]\s*文章內文|每行最多可容納|編輯文章|請輸入標題|請輸入密碼|請輸入推文|推文確認|確認.*[Yy/Nn]|Ctrl[-+]X|\(Ctrl\+X\)|\^X\s*(?:發表|寄出|存檔)/i.test(bottom)) {
+    const lastLine = bottomPhysical[bottomPhysical.length - 1] || '';
+    const isNonComposeFooter = /瀏覽\s+第\s*\d+|目前顯示\s*[:：]|文章選讀|文章列表|系列文章|文摘列表|信件列表/.test(lastLine);
+    if (
+      /可多行.*TAB|按\s*TAB\s*加行|Backspace\s*刪空行|取消評分|評分明細|不喜歡\s*[（(]噓[）)]|編輯\s*[:：]\s*\[1\]\s*文章內文|每行最多可容納|編輯文章|請輸入標題|請輸入密碼|請輸入推文|請輸入留言|推文確認|確定要送出嗎|留言\s+\d+\/\d+|確認.*[Yy/Nn]|Ctrl[-+]X|\(Ctrl\+X\)|\^X\s*(?:發表|寄出|存檔)/i.test(bottom)
+      || (!isNonComposeFooter && /請輸入留言\s*[（(][^）)\n]*(?:Tab\/Ctrl-I|Enter換行)/i.test(lines.join('\n')))
+    ) {
       return 'compose';
     }
 
@@ -1228,6 +1248,7 @@ export class LiveChatModal {
     const hasPushLine = lines.some((l) =>
       /^\s*[推噓→]\s+[a-zA-Z0-9_-]+\s*[:：]/.test(l)
       || ArticleParser.isNewRawCommentHeader(l)
+      || Boolean(ArticleParser.parseNewInlineCommentLine(l, { allowOpWithoutId: false, allowNarrow: false }))
       || Boolean(ArticleParser.parseNewFormattedCommentHeader(l, { allowNarrow: false }))
     );
     const isReading = hasReadingFooter
@@ -2954,6 +2975,8 @@ export class LiveChatModal {
 
     const row = document.createElement('div');
     row.className = `live-chat-msg tag-${tagTypeClass}${p.isDeleted ? ' is-deleted' : ''}`;
+    const msgKey = this.makeSignature(p);
+    if (row.dataset) row.dataset.msgKey = msgKey;
     if (isOptimistic || p.isMine) row.classList.add('is-mine');
     if (isBlacklisted) {
       if (mode === 'dim') row.classList.add('blacklisted-dim');
@@ -3016,7 +3039,132 @@ export class LiveChatModal {
       this.showUserMenu(e, user);
     });
 
+    if (this.expandedInlineImages?.size > 0 && msgKey) {
+      for (const entry of this.expandedInlineImages.values()) {
+        if (entry.msgKey === msgKey) {
+          row.appendChild(this.createInlineImageElement(entry.imageUrl, entry.rawUrl, entry.msgKey));
+        }
+      }
+    }
+
     return row;
+  }
+
+  createInlineImageElement(imageUrl, rawUrl, msgKey = '') {
+    const wrap = document.createElement('div');
+    wrap.className = 'live-inline-img-wrap';
+    wrap.setAttribute?.('data-img-url', imageUrl);
+    wrap.setAttribute?.('data-raw-url', rawUrl || imageUrl);
+    if (wrap.dataset) {
+      wrap.dataset.imgUrl = imageUrl;
+      wrap.dataset.rawUrl = rawUrl || imageUrl;
+    }
+
+    const img = document.createElement('img');
+    img.className = 'live-inline-img';
+    img.referrerPolicy = 'no-referrer';
+    img.loading = 'lazy';
+    img.alt = '留言圖片';
+    img.src = imageUrl;
+    img.addEventListener('click', (e) => {
+      e?.stopPropagation?.();
+      wrap.classList?.toggle?.('is-expanded');
+    });
+    img.onload = () => {
+      if (this.autoScroll && this.streamEl) {
+        this.streamEl.scrollTop = this.streamEl.scrollHeight;
+      }
+    };
+    img.onerror = () => {
+      if (img.dataset && !img.dataset.proxyTried) {
+        img.dataset.proxyTried = 'true';
+        img.src = getProxiedImageUrl(imageUrl);
+      } else {
+        wrap.classList?.add?.('is-broken');
+      }
+    };
+
+    const errorSpan = document.createElement('span');
+    errorSpan.className = 'live-inline-img-error';
+    errorSpan.textContent = '圖片載入失敗，可點右側在瀏覽器開啟';
+
+    const actions = document.createElement('div');
+    actions.className = 'live-inline-img-actions';
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'live-inline-img-btn live-inline-img-close';
+    closeBtn.textContent = '▲ 收合';
+    closeBtn.addEventListener('click', (e) => {
+      e?.preventDefault?.();
+      e?.stopPropagation?.();
+      if (msgKey) this.expandedInlineImages?.delete?.(`${msgKey}|${imageUrl}`);
+      if (typeof wrap.remove === 'function') {
+        wrap.remove();
+      } else {
+        wrap.parentElement?.removeChild?.(wrap);
+      }
+    });
+
+    const openBtn = document.createElement('button');
+    openBtn.type = 'button';
+    openBtn.className = 'live-inline-img-btn live-inline-img-open';
+    openBtn.textContent = '↗ 瀏覽器';
+    openBtn.addEventListener('click', (e) => {
+      e?.preventDefault?.();
+      e?.stopPropagation?.();
+      openExternalUrl(rawUrl || imageUrl).catch(console.error);
+    });
+
+    actions.appendChild(closeBtn);
+    actions.appendChild(openBtn);
+    wrap.appendChild(img);
+    wrap.appendChild(errorSpan);
+    wrap.appendChild(actions);
+    return wrap;
+  }
+
+  toggleInlineImage(imgLink) {
+    if (!imgLink) return null;
+    const rawUrl = this._getAttr(imgLink, 'imgUrl', 'data-img-url') || imgLink.href || '';
+    const normalized = normalizeImageUrl(rawUrl);
+    let imageUrl;
+    try {
+      const parsed = new URL(normalized);
+      if (!['http:', 'https:'].includes(parsed.protocol)) return null;
+      imageUrl = parsed.href;
+    } catch {
+      return null;
+    }
+
+    const row = this._findAncestorByClass(imgLink, 'live-chat-msg') || imgLink.parentElement;
+    if (!row) return null;
+    const msgKey = row.dataset?.msgKey || '';
+    const entryKey = `${msgKey}|${imageUrl}`;
+
+    const children = Array.from(row.children || []);
+    const existing = children.find((child) => {
+      if (!child?.classList?.contains?.('live-inline-img-wrap')) return false;
+      const childUrl = this._getAttr(child, 'imgUrl', 'data-img-url');
+      return childUrl === imageUrl;
+    });
+
+    if (existing) {
+      if (msgKey) this.expandedInlineImages?.delete?.(entryKey);
+      if (typeof existing.remove === 'function') {
+        existing.remove();
+      } else {
+        row.removeChild?.(existing);
+      }
+      return 'collapsed';
+    }
+
+    const inlineWrap = this.createInlineImageElement(imageUrl, rawUrl || imageUrl, msgKey);
+    row.appendChild(inlineWrap);
+    if (msgKey) {
+      this.expandedInlineImages?.set?.(entryKey, { msgKey, imageUrl, rawUrl: rawUrl || imageUrl });
+    }
+    return 'expanded';
   }
 
   showUserMenu(e, user) {
@@ -3446,6 +3594,7 @@ export class LiveChatModal {
 
       const imgLink = this._findAncestorByClass(e?.target, 'live-chat-img-link');
       if (imgLink) {
+        if (typeof document !== 'undefined' && document.body?.classList?.contains?.('is-mobile')) return;
         this.hideYoutubePreviewImmediate();
         this.currentHoverYtLink = null;
         if (this.currentHoverImgLink !== imgLink) {
@@ -3523,6 +3672,7 @@ export class LiveChatModal {
 
       const imgLink = this._findAncestorByClass(e?.target, 'live-chat-img-link');
       if (imgLink) {
+        if (typeof document !== 'undefined' && document.body?.classList?.contains?.('is-mobile')) return;
         this.hideYoutubePreviewImmediate();
         this.currentHoverYtLink = null;
         this.currentHoverImgLink = imgLink;
@@ -3561,6 +3711,16 @@ export class LiveChatModal {
         if (ytInfo) {
           this.openYoutubeMiniPlayer(ytInfo);
         }
+        return;
+      }
+
+      const imgLink = this._findAncestorByClass(e?.target, 'live-chat-img-link');
+      if (imgLink) {
+        e?.preventDefault?.();
+        e?.stopPropagation?.();
+        this.currentHoverImgLink = null;
+        this.imagePreview?.hideImmediate?.();
+        this.toggleInlineImage(imgLink);
       }
     });
 

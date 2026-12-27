@@ -576,14 +576,31 @@ export class PushHelper {
     return /取消評分|評分明細|不喜歡\s*[（(]噓[）)]/.test(bottomText);
   }
 
-  isMultilineCommentPrompt(tab = this.getActiveTab?.()) {
-    if (!tab?.buf) return false;
+  getNewCommentPromptMode(tab = this.getActiveTab?.()) {
+    if (!tab?.buf) return null;
     const lastLine = this.getBottomPromptText(tab, 1);
-    if (/瀏覽\s+第\s*\d+|目前顯示\s*[:：]?\s*第\s*\d+|\(←(?:\/q)?\)離開|\(h\)說明|\(y\)回應\s*\(X\)推文|文章選讀|文章列表|系列文章|文摘列表|信件列表/.test(lastLine)) {
-      return false;
+    if (/瀏覽\s+第\s*\d+|目前顯示\s*[:：]?\s*第\s*\d+|\(←(?:\/q)?\)離開|\(h\)說明|\(y\)回應\s*\(X\)(?:推文|留言)|文章選讀|文章列表|系列文章|文摘列表|信件列表/.test(lastLine)) {
+      return null;
+    }
+    if (this.isConfirmSavePrompt(tab)) {
+      return null;
+    }
+    const screenText = this.getBottomPromptText(tab, Math.min(tab.buf.rows || 24, 18));
+    if (/請輸入留言\s*[（(][^）)\n]*Enter換行[^）)\n]*\^X送出/i.test(screenText) || /留言\s+\d+\/\d+[^\n]*\(\^X\)送出/i.test(screenText)) {
+      return 'multiline-ctrlx';
     }
     const bottomText = this.getBottomPromptText(tab, 4);
-    return /可多行.*TAB|按\s*TAB\s*加行|Backspace\s*刪空行|Ctrl-C\s*取消/i.test(bottomText);
+    if (/請輸入留言\s*[（(]Tab\/Ctrl-I\s*改為多行[）)]/i.test(bottomText)) {
+      return 'single-tab';
+    }
+    if (/可多行.*TAB|按\s*TAB\s*加行|Backspace\s*刪空行|Ctrl-C\s*取消/i.test(bottomText)) {
+      return 'legacy-tab';
+    }
+    return null;
+  }
+
+  isMultilineCommentPrompt(tab = this.getActiveTab?.()) {
+    return Boolean(this.getNewCommentPromptMode(tab));
   }
 
   isConfirmSavePrompt(tab = this.getActiveTab?.()) {
@@ -598,7 +615,7 @@ export class PushHelper {
     const lastLine = bottomLines[bottomLines.length - 1] || '';
 
     // If bottom line is BBS reading status bar, article list, or reply prompt, definitely not in push input
-    if (/瀏覽\s+第\s*\d+|目前顯示\s*[:：]?\s*第\s*\d+|100%|\(←(?:\/q)?\)離開|\(h\)說明|\(y\)回應\s*\(X\)推文|文章選讀|文章列表|系列文章|文摘列表|信件列表|看板《|採用原標題|文章發表綱領|回應至/.test(lastLine)) {
+    if (/瀏覽\s+第\s*\d+|目前顯示\s*[:：]?\s*第\s*\d+|100%|\(←(?:\/q)?\)離開|\(h\)說明|\(y\)回應\s*\(X\)(?:推文|留言)|文章選讀|文章列表|系列文章|文摘列表|信件列表|看板《|採用原標題|文章發表綱領|回應至/.test(lastLine)) {
       return false;
     }
 
@@ -706,19 +723,42 @@ export class PushHelper {
       return { status: 'aborted', error: '終端機目前處於文章編輯或回應狀態，已安全停止留言' };
     }
 
-    // Send first line, then press TAB to add each subsequent line (max 15 lines)
-    await this.sendKeystroke(batch[0], tab, inputLease);
-    for (let i = 1; i < batch.length; i++) {
-      await this.sleep(lineDelay, signal);
-      if (this.abortController || signal?.aborted) return { status: 'aborted' };
-      await this.sendKeystroke('\t', tab, inputLease);
-      await this.sleep(lineDelay, signal);
-      if (this.abortController || signal?.aborted) return { status: 'aborted' };
-      await this.sendKeystroke(batch[i], tab, inputLease);
+    const promptMode = this.getNewCommentPromptMode(tab);
+    if (promptMode === 'single-tab' && batch.length === 1) {
+      // Single-line mode: send text + Enter, then confirm y\r if prompted
+      await this.sendKeystroke(batch[0], tab, inputLease);
+      await this.sendKeystroke('\r', tab, inputLease);
+    } else if (promptMode === 'single-tab' || promptMode === 'multiline-ctrlx') {
+      // Final Dec 2026 PTT2 multiline editor: Tab enters multiline (from single-tab),
+      // Enter adds a newline, Ctrl+X (\x18) submits.
+      if (promptMode === 'single-tab') {
+        await this.sendKeystroke('\t', tab, inputLease);
+        await this.sleep(keyDelay, signal);
+        if (this.abortController || signal?.aborted) return { status: 'aborted' };
+      }
+      await this.sendKeystroke(batch[0], tab, inputLease);
+      for (let i = 1; i < batch.length; i++) {
+        await this.sleep(lineDelay, signal);
+        if (this.abortController || signal?.aborted) return { status: 'aborted' };
+        await this.sendKeystroke('\r', tab, inputLease);
+        await this.sleep(lineDelay, signal);
+        if (this.abortController || signal?.aborted) return { status: 'aborted' };
+        await this.sendKeystroke(batch[i], tab, inputLease);
+      }
+      await this.sendKeystroke('\x18', tab, inputLease);
+    } else {
+      // Legacy Nov 2026 beta multiline editor: TAB adds a line, Enter submits
+      await this.sendKeystroke(batch[0], tab, inputLease);
+      for (let i = 1; i < batch.length; i++) {
+        await this.sleep(lineDelay, signal);
+        if (this.abortController || signal?.aborted) return { status: 'aborted' };
+        await this.sendKeystroke('\t', tab, inputLease);
+        await this.sleep(lineDelay, signal);
+        if (this.abortController || signal?.aborted) return { status: 'aborted' };
+        await this.sendKeystroke(batch[i], tab, inputLease);
+      }
+      await this.sendKeystroke('\r', tab, inputLease);
     }
-
-    // Finish multiline input with Enter
-    await this.sendKeystroke('\r', tab, inputLease);
     await this.sleep(keyDelay, signal);
     if (this.abortController || signal?.aborted) return { status: 'aborted' };
 

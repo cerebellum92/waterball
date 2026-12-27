@@ -116,12 +116,14 @@ export class ConnectionController {
       connectBtn.addEventListener('click', () => {
         connectBtn.blur();
         this.onFocusTerminal(true);
-        this.connect();
+        if (typeof this.onConnectRequest === 'function') this.onConnectRequest();
+        else this.connect();
       });
     }
 
     if (disconnectBtn) {
       disconnectBtn.addEventListener('click', () => {
+        this.onManualDisconnect?.(this.tabManager?.getActiveTab()?.id);
         this.disconnect();
       });
     }
@@ -131,11 +133,16 @@ export class ConnectionController {
         if (e.key === 'Enter') {
           addressInput.blur();
           this.onFocusTerminal(true);
+          const triggerConnect = () => {
+            if (typeof this.onConnectRequest === 'function') this.onConnectRequest();
+            else this.connect();
+          };
           const activeTab = this.tabManager.getActiveTab();
           if (activeTab?.isConnected) {
-            this.disconnect().then(() => this.connect());
+            this.onManualDisconnect?.(activeTab.id);
+            this.disconnect().then(triggerConnect);
           } else {
-            this.connect();
+            triggerConnect();
           }
         }
       });
@@ -760,9 +767,14 @@ export class ConnectionController {
         activeTab.id,
         customCreds,
         (data, signal) => this.sendDataToTab(activeTab.id, data, { sensitive: true, signal, expectedAttempt: attempt }),
-        '', { sendOtp: (code, signal) => this.sendQuickLoginOtp(activeTab.id, attempt, code, signal) }
+        '',
+        {
+          sendOtp: (code, signal) => this.sendQuickLoginOtp(activeTab.id, attempt, code, signal),
+          getOtpCode: options?.getOtpCode,
+          onCleanup: options?.onLoginCleanup,
+        }
       );
-    } else if (matchedBm && matchedBm.username) {
+    } else if (!options?.skipBookmarkAutoLogin && matchedBm && matchedBm.username && !matchedBm.hasIosVault) {
       try {
         const creds = await this.settingsManager.getDecryptedCredentials(matchedBm);
         if (!isCurrent()) return;

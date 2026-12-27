@@ -148,8 +148,16 @@ export class TermView {
     this.onArticleClick = null;
     this.onBoardClick = null;
     this.onShortcutClick = null;
+    this.onTouchSwipe = null;
+    this.onTouchVerticalScroll = null;
+    this.getTouchSwipeMode = null;
+    this.onTwoFingerSwipe = null;
+    this.onBlankTap = null;
+    this.canTouchSwipe = null;
+    this._lastTouchAt = 0;
 
     this.initMouseEvents();
+    this.initTouchGestures();
 
     this.buf.onUpdate = () => {
       if (this.selection && !this.isSelecting && this.hasSelectionScreenChanged()) {
@@ -193,8 +201,63 @@ export class TermView {
     }
   }
 
+  isSyntheticMouseEvent() {
+    return this._lastTouchAt > 0 && (Date.now() - this._lastTouchAt) < 500;
+  }
+
+  handleTapAtPos(pos) {
+    if (!pos) return false;
+    if (this.isRowMasked(pos.row)) {
+      this.revealBlacklistRow(pos.row);
+      return true;
+    }
+    const url = this.getAccessibleUrlAt(pos.col, pos.row);
+    if (url) {
+      this.onUrlClick?.(url.url);
+      return true;
+    }
+    const aid = this.getAccessibleAidAt(pos.col, pos.row);
+    if (aid) {
+      this.onAidClick?.(aid);
+      return true;
+    }
+    const shortcut = this.mouseBrowsingEnabled
+      ? this.getShortcutAt(pos.col, pos.row)
+      : null;
+    if (shortcut) {
+      this.onShortcutClick?.(shortcut);
+      return true;
+    }
+    const action = this.getMouseActionAt(pos.col, pos.row);
+    if (action?.type === 'waiting') {
+      this.onShortcutClick?.(action);
+      return true;
+    }
+    if (this.mouseBrowsingEnabled && this.isPttArticleListScreen() && this.isArticleListRow(pos.row)) {
+      this.onArticleClick?.(pos.row);
+      return true;
+    }
+    if (
+      this.mouseBrowsingEnabled &&
+      this.getBbsState() === 'mail-list' &&
+      (this.isArticleListRow(pos.row) || this.isMailListRow(pos.row))
+    ) {
+      this.onArticleClick?.(pos.row);
+      return true;
+    }
+    if (this.mouseBrowsingEnabled && this.getBbsState() === 'board-list' && this.isBoardListRow(pos.row)) {
+      this.onBoardClick?.(pos.row);
+      return true;
+    }
+    this.onBlankTap?.({ col: pos.col, row: pos.row, state: this.getBbsState() });
+    return false;
+  }
+
+  initTouchGestures() {}
+
   initMouseEvents() {
     this.canvas.addEventListener('mousedown', (e) => {
+      if (this.isSyntheticMouseEvent()) return;
       if (e.button === 0) { // Left click
         const pos = this.getGridPos(e);
         this.isSelecting = true;
@@ -221,6 +284,7 @@ export class TermView {
     sideTarget.addEventListener('mouseup', (e) => handleSideButtonEvent(e, true));
 
     window.addEventListener('mousemove', (e) => {
+      if (this.isSyntheticMouseEvent()) return;
       if (this.isSelecting && this.mouseDownPos) {
         const dx = e.clientX - this.mouseDownPixel.x;
         const dy = e.clientY - this.mouseDownPixel.y;
@@ -357,47 +421,19 @@ export class TermView {
     });
 
     window.addEventListener('mouseup', (e) => {
+      if (this.isSyntheticMouseEvent()) return;
       if (this.isSelecting) {
         this.isSelecting = false;
         if (this.isDragging && this.selection) {
           this.selectionSnapshot = this.getScreenTextSnapshot();
           this.onSelectionComplete?.(this.selection);
         } else if (!this.isDragging && this.mouseDownPos) {
-          if (this.isRowMasked(this.mouseDownPos.row)) {
-            this.revealBlacklistRow(this.mouseDownPos.row);
-            this.mouseDownPixel = null;
-            return;
-          }
-          const url = this.getAccessibleUrlAt(this.mouseDownPos.col, this.mouseDownPos.row);
-          if (url) {
-            this.onUrlClick?.(url.url);
-          } else {
-            const aid = this.getAccessibleAidAt(this.mouseDownPos.col, this.mouseDownPos.row);
-            if (aid) {
-              this.onAidClick?.(aid);
-            } else {
-              const shortcut = this.mouseBrowsingEnabled
-                ? this.getShortcutAt(this.mouseDownPos.col, this.mouseDownPos.row)
-                : null;
-            if (shortcut) {
-              this.onShortcutClick?.(shortcut);
-            } else {
-              const action = this.getMouseActionAt(this.mouseDownPos.col, this.mouseDownPos.row);
-              if (action?.type === 'waiting') {
-                this.onShortcutClick?.(action);
-              } else if (this.mouseBrowsingEnabled && this.isPttArticleListScreen() && this.isArticleListRow(this.mouseDownPos.row)) {
-                this.onArticleClick?.(this.mouseDownPos.row);
-              } else if (this.mouseBrowsingEnabled && this.getBbsState() === 'board-list' && this.isBoardListRow(this.mouseDownPos.row)) {
-                this.onBoardClick?.(this.mouseDownPos.row);
-              }
-            }
-          }
+          this.handleTapAtPos(this.mouseDownPos);
         }
+        this.isDragging = false;
+        this.mouseDownPixel = null;
       }
-      this.isDragging = false;
-      this.mouseDownPixel = null;
-    }
-  });
+    });
 
     // Mouse wheel scrolling
     let lastWheelTime = 0;
@@ -486,8 +522,154 @@ export class TermView {
   }
 
   getLogicalPush(row) {
-    // Only inherit an author across visibly full, indented continuation rows.
-    const continuation = r => {
+    if (row < 0 || row >= this.buf.rows - 1) return null;
+
+    const getOpAuthorFromScreen = () => {
+      for (let r = 0; r < Math.min(4, this.buf.rows); r++) {
+        const m = this.getRowText(r).match(/^\s*作者(?:\s*[:：]\s*|\s+)([a-zA-Z][a-zA-Z0-9_]{1,11})/);
+        if (m) return m[1];
+      }
+      return '';
+    };
+
+    const hasFooterOrCommentAbove = (targetRow) => {
+      for (let r = targetRow - 1; r >= 0; r--) {
+        const t = this.getRowText(r);
+        if (/^\s*※\s*發信站\s*[:：]/.test(t) || /\s+#~?\d+\s*$/.test(t) || /^\s*[推噓→]\s+[a-zA-Z][a-zA-Z0-9_]{1,11}\s*[:：]/.test(t)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const opAuthor = getOpAuthorFromScreen();
+
+    const parseHeaderAt = (r) => {
+      if (r < 0 || r >= this.buf.rows - 1) return null;
+      const text = this.getRowText(r);
+
+      // 1. Raw new comment format: |user|content...
+      const rawMatch = text.match(/^\s*\|([a-zA-Z][a-zA-Z0-9_]{1,11})!?\|(.*)$/);
+      if (rawMatch) return { author: rawMatch[1], content: rawMatch[2], isNew: true, hasId: true, isExplicitCont: false };
+
+      // 2. New inline comment format (all 4 display themes with trailing #N / #~N)
+      const fullMeta = text.match(/(?:\s+(?:推|噓|→))?(?:\s+(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F:]{7,}))?\s+(\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\s+\d{1,2}:\d{2})\s+#~?\d+\s*$/);
+      const narrowMeta = !fullMeta ? text.match(/\s+#~?\d+\s*$/) : null;
+      if (fullMeta || narrowMeta) {
+        const body = text.slice(0, (fullMeta || narrowMeta).index);
+        const um = body.match(/^\s*(?:[推噓→]\s+)?([a-zA-Z][a-zA-Z0-9_]{1,11})!?\s*[:：]\s*(.*)$/);
+        if (um) return { author: um[1], content: um[2], isNew: true, hasId: true, isExplicitCont: false };
+        if (fullMeta && opAuthor && !/^\s*※/.test(body) && body.trim() && hasFooterOrCommentAbove(r)) {
+          return { author: opAuthor, content: body.trim(), isNew: true, hasId: false, isExplicitCont: false };
+        }
+      }
+
+      // 3. Older header-only new comment format: user ... [~N] / #~N
+      const headerOnlyMatch = text.match(/^\s{0,2}([a-zA-Z][a-zA-Z0-9_]{1,11})!?\s{2,}(?:\d{1,3}(?:\.\d{1,3}){3}\s+)?\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\s+\d{1,2}:\d{2}\s+(?:\[~?\d+\]|#~?\d+)\s*$/);
+      if (headerOnlyMatch) return { author: headerOnlyMatch[1], content: '', isNew: true, hasId: true, isExplicitCont: false };
+
+      // 4. Legacy PTT push OR 經典醒目 continuation ("→ user: ...")
+      const legacyMatch = text.match(/^\s*([推噓→])\s+([a-zA-Z][a-zA-Z0-9_]{1,11})\s*[:：](.*)$/);
+      if (legacyMatch) {
+        return {
+          author: legacyMatch[2],
+          content: legacyMatch[3],
+          isNew: false,
+          hasId: true,
+          isExplicitCont: legacyMatch[1] === '→' && !/\d{1,2}\/\d{1,2}\s+\d{1,2}:\d{2}\s*$/.test(text),
+        };
+      }
+
+      // 5. 經典批兔 indented continuation ("   user:...")
+      const p2ContMatch = text.match(/^\s{1,4}([a-zA-Z][a-zA-Z0-9_]{1,11})\s*[:：](.*)$/);
+      if (p2ContMatch && hasFooterOrCommentAbove(r)) {
+        return { author: p2ContMatch[1], content: p2ContMatch[2], isNew: true, hasId: true, isExplicitCont: true };
+      }
+
+      return null;
+    };
+
+    const parseNewContLine = (r) => {
+      if (r <= 0 || r >= this.buf.rows - 1) return null;
+      const t = this.getRowText(r);
+      if (!t.trim() || /^\s*※\s/.test(t)) return null;
+      const arrowOnly = t.match(/^\s*→\s{2,}(\S.*)$/);
+      if (arrowOnly && !/^\s*→\s+[a-zA-Z][a-zA-Z0-9_]{1,11}\s*[:：]/.test(t)) {
+        return { kind: 'arrow', text: arrowOnly[1] };
+      }
+      if (/^ {2,}\S/.test(t) && !parseHeaderAt(r)) {
+        return { kind: 'indent', text: t.trimStart() };
+      }
+      return null;
+    };
+
+    // Walk upward to check if `row` belongs to a new-style comment header (handles blank col 79).
+    const ownHeader = parseHeaderAt(row);
+    const ownCont = !ownHeader ? parseNewContLine(row) : null;
+    if (ownCont || ownHeader?.isExplicitCont) {
+      let scan = row - 1;
+      const targetAuthorLower = ownHeader?.isExplicitCont ? ownHeader.author.toLowerCase() : null;
+      while (scan >= 0) {
+        const h = parseHeaderAt(scan);
+        if (h && !h.isExplicitCont) {
+          if (h.isNew && (!targetAuthorLower || h.author.toLowerCase() === targetAuthorLower)) {
+            let content = h.content;
+            const anchorLower = h.author.toLowerCase();
+            for (let next = scan + 1; next < this.buf.rows - 1; next++) {
+              const nh = parseHeaderAt(next);
+              if (nh && !nh.isExplicitCont) break;
+              if (nh?.isExplicitCont) {
+                if (nh.author.toLowerCase() !== anchorLower) break;
+                content += nh.content;
+                continue;
+              }
+              const nc = parseNewContLine(next);
+              if (!nc) break;
+              content += nc.text;
+            }
+            return { author: h.author, content };
+          }
+          break;
+        }
+        if (h?.isExplicitCont) {
+          if (targetAuthorLower && h.author.toLowerCase() !== targetAuthorLower) break;
+          scan--;
+          continue;
+        }
+        if (parseNewContLine(scan)) {
+          scan--;
+          continue;
+        }
+        break;
+      }
+    }
+
+    // Direct new-style comment header row: collect all its continuations (even with blank col 79).
+    if (ownHeader?.isNew && !ownHeader.isExplicitCont) {
+      let content = ownHeader.content;
+      const anchorLower = ownHeader.author.toLowerCase();
+      for (let next = row + 1; next < this.buf.rows - 1; next++) {
+        const nh = parseHeaderAt(next);
+        if (nh && !nh.isExplicitCont) break;
+        if (nh?.isExplicitCont) {
+          if (nh.author.toLowerCase() !== anchorLower) break;
+          content += nh.content;
+          continue;
+        }
+        const nc = parseNewContLine(next);
+        if (!nc) break;
+        content += nc.text;
+      }
+      return { author: ownHeader.author, content };
+    }
+
+    // Standalone explicit continuation whose header scrolled off screen
+    if (ownHeader?.isExplicitCont) {
+      return { author: ownHeader.author, content: ownHeader.content };
+    }
+
+    // Legacy fallback: only inherit an author across visibly full, indented continuation rows.
+    const continuation = (r) => {
       if (r <= 0 || r >= this.buf.rows - 1) return false;
       const previous = this.buf.lines[r - 1];
       const tail = previous?.[this.buf.cols - 1];
@@ -565,8 +747,10 @@ export class TermView {
       if (this.isArticleListRow(r)) articleRows++;
     }
 
+    const isNonComposeFooter = /瀏覽\s+第\s*\d+|目前顯示\s*[:：]|文章選讀|文章列表|系列文章|文摘列表|信件列表/.test(lastRow);
     if (
-      /每行最多可容納|編輯文章|請輸入標題|請輸入密碼|請輸入.*密碼|請輸入推文|推文確認|確認.*[Yy/Nn]|Ctrl[-+]X|\(Ctrl\+X\)|\^X\s*(?:發表|寄出|存檔)|確定要儲存變更嗎|\[Y\/S\]儲存|以上資料是否正確|確定要放棄填寫嗎/.test(bottom) ||
+      /每行最多可容納|編輯文章|請輸入標題|請輸入密碼|請輸入.*密碼|請輸入推文|請輸入留言|推文確認|確定要送出嗎|確認.*[Yy/Nn]|Ctrl[-+]X|\(Ctrl\+X\)|\^X\s*(?:發表|寄出|存檔)|確定要儲存變更嗎|\[Y\/S\]儲存|以上資料是否正確|確定要放棄填寫嗎/.test(bottom) ||
+      (!isNonComposeFooter && /請輸入留言\s*[（(][^）)\n]*(?:Tab\/Ctrl-I|Enter換行)/i.test(whole)) ||
       /\[\s*項目\s*\d+\s*\/\s*\d+\s*\]/.test(top)
     ) {
       return 'compose';
@@ -575,12 +759,19 @@ export class TermView {
       return 'waiting-enter';
     }
     const isDigestList = /^\s*(?:【功能鍵】|【板\s*主】|精華列表|精華管理|標記項目)(?:\s|$)/.test(lastRow);
+    const isMailInboxHeader = /信\s*件\s*標\s*題/.test(top) || /^\s*(?:鴻雁往返|信件列表)(?:\s|$)/.test(lastRow);
+    const isMailMenuHeader = /處理信箋選單|私人信件區|電子郵件|邮件选单|郵件選單/.test(top);
+    if (isMailInboxHeader || isMailMenuHeader) return 'mail-list';
     const hasArticleListCaption = /文章選讀|文章列表|系列文章|文摘列表|相關文章|搜尋系列|同作者|標題搜尋|推文搜尋|搜尋結果/.test(lastRow)
       || /文章選讀|文章列表|系列文章|文摘列表|相關文章|搜尋系列|同作者|標題搜尋|推文搜尋|搜尋結果/.test(bottom);
     const hasArticleColHeader = /編號\s+(?:[^\n]{0,12})?(?:日\s*期|價\s*格)\s+作\s*者/.test(top);
     const hasBoardListHeader = /看板《|【(?:板|版)主|板主\s*[:：]|版主\s*[:：]/.test(top);
+    const isExplicitBoardList = !hasArticleColHeader && !hasArticleListCaption && (
+      /編號\s+看\s*板\s+類別/.test(top) ||
+      /^\s*(?:選擇看板|看板列表|我的最愛|分類看板)(?:\s|$)/.test(lastRow)
+    );
     if (
-      !isDigestList && (
+      !isDigestList && !isExplicitBoardList && (
         (
           articleRows >= 2 &&
           (/目前顯示\s*[:：]|【看板列表】|文章選讀|文章列表|系列文章|文摘列表|相關文章|搜尋系列|同作者|版主|板主|看板/.test(top + bottom) ||
@@ -594,7 +785,6 @@ export class TermView {
     }
     if (/看板列表|討論區列表|个人定制区|板板列表|我的最愛|分類看板/.test(top) || /^\s*(?:選擇看板|看板列表|我的最愛|分類看板)(?:\s|$)/.test(lastRow)) return 'board-list';
     if (/好朋友列表|使用者列表|休閒聊天/.test(top)) return 'friend-list';
-    if (/處理信箋選單|電子郵件|邮件选单/.test(top) || /^\s*(?:鴻雁往返|信件列表)(?:\s|$)/.test(lastRow)) return 'mail-list';
     const isNativeLiveFooter =
       /實況(?:中|暫停)?\s+(?:\d{1,2}:)?\d{2}:\d{2}(?:\s+\[\+\d+\])?/.test(lastRow) ||
       /實況(?:中|暫停|模式)?[^\n]*(?:\[\+\d+\]|\(B\)鈴聲|\(T\/M\/S\)調時|\([←q/v]+\)(?:離開|結束|關閉))/.test(lastRow) ||
@@ -756,6 +946,9 @@ export class TermView {
     if (this.isPttArticleListScreen() && this.isArticleListRow(row)) {
       return { type: 'article', row, startCol: 0, endCol: this.buf.cols - 1 };
     }
+    if (this.getBbsState() === 'mail-list' && (this.isArticleListRow(row) || this.isMailListRow(row))) {
+      return { type: 'article', row, startCol: 0, endCol: this.buf.cols - 1 };
+    }
     if (this.getBbsState() === 'board-list' && this.isBoardListRow(row)) {
       return { type: 'board', row, startCol: 0, endCol: this.buf.cols - 1 };
     }
@@ -768,6 +961,11 @@ export class TermView {
   isBoardListRow(r) {
     if (r <= 0 || r >= this.buf.rows - 1) return false;
     return /^\s*(?:[●○◎☆★>]\s*)?\d+(?:\s|\)|ˇ)/.test(this.getRowText(r));
+  }
+
+  isMailListRow(r) {
+    if (r <= 0 || r >= this.buf.rows - 1) return false;
+    return /^\s*(?:[●○◎☆★>]\s*)?\d+\s+[+~rRmMdDsS!=\s]{0,6}?\d{1,2}\/\d{1,2}\s+\S+/.test(this.getRowText(r));
   }
 
   setMouseBrowsingEnabled(enabled) {
@@ -1005,10 +1203,11 @@ export class TermView {
   }
 
   getCharWidth(ch, fontSize, ctx) {
-    let w = this.measureCache.get(ch);
+    const key = `${fontSize}:${ch}`;
+    let w = this.measureCache.get(key);
     if (w === undefined) {
       w = ctx.measureText(ch).width;
-      this.measureCache.set(ch, w);
+      this.measureCache.set(key, w);
     }
     return w;
   }
@@ -1750,7 +1949,171 @@ export class TermView {
     this.redraw();
   }
 
+  /**
+   * Renders an array of TermBuf-compatible cell rows to an offscreen PNG data URL
+   * at exact BBS 2:1 cell aspect ratio (preserving box-drawing, block/triangle art,
+   * CJK 2-column alignment, and double-byte split-color 雙色字).
+   */
+  renderCellRowsToDataUrl(cellRows, { cols = this.buf?.cols || 80, logicalWidth = 640 } = {}) {
+    if (!Array.isArray(cellRows) || cellRows.length === 0) return null;
+    if (typeof document === 'undefined' || !document.createElement) return null;
+
+    const canvas = document.createElement('canvas');
+    if (!canvas || typeof canvas.getContext !== 'function' || typeof canvas.toDataURL !== 'function') {
+      return null;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    const safeCols = Math.max(1, Number(cols) || 80);
+    const rowCount = cellRows.length;
+    const cellW = logicalWidth / safeCols;
+    const cellH = cellW * 2;
+    const logicalH = Math.ceil(cellH * rowCount);
+    const dpr = Math.min(Math.max((typeof window !== 'undefined' && window.devicePixelRatio) || 2, 1), 3);
+
+    canvas.width = Math.round(logicalWidth * dpr);
+    canvas.height = Math.round(logicalH * dpr);
+    ctx.scale(dpr, dpr);
+
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, logicalWidth, logicalH);
+
+    const fontScale = (typeof this.terminalFontScale === 'number' && Number.isFinite(this.terminalFontScale))
+      ? this.terminalFontScale
+      : 0.92;
+    const fontSize = Math.floor(cellH * fontScale);
+    ctx.font = `${fontSize}px ${this.getRenderFontFamilyString()}`;
+    ctx.textBaseline = 'middle';
+
+    const snapX = (v) => Math.round(v * dpr) / dpr;
+    const snapY = (v) => Math.round(v * dpr) / dpr;
+    const getCellFg = (cell) => (typeof cell?.getFg === 'function' ? cell.getFg() : (cell?.fg ?? 7));
+    const getCellBg = (cell) => (typeof cell?.getBg === 'function' ? cell.getBg() : (cell?.bg ?? 0));
+
+    for (let localRow = 0; localRow < rowCount; localRow++) {
+      const line = cellRows[localRow];
+      if (!line) continue;
+      const y1 = snapY(localRow * cellH);
+      const y2 = snapY((localRow + 1) * cellH);
+      const cellHeight = y2 - y1;
+      const centerY = y1 + cellHeight * 0.52;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, y1, logicalWidth, cellHeight);
+      ctx.clip();
+
+      // 1. Background spans
+      let bgStartCol = 0;
+      let curBg = getCellBg(line[0]);
+      for (let c = 1; c <= safeCols; c++) {
+        const bg = (c < safeCols) ? getCellBg(line[c]) : -1;
+        if (bg !== curBg) {
+          if (curBg !== 0) {
+            const x1 = snapX(bgStartCol * cellW);
+            const x2 = snapX(c * cellW);
+            ctx.fillStyle = typeof curBg === 'string' ? curBg : (TERM_COLORS[curBg] || '#000000');
+            ctx.fillRect(x1, y1, x2 - x1, cellHeight + 0.6 / dpr);
+          }
+          bgStartCol = c;
+          curBg = bg;
+        }
+      }
+
+      // 2. Foreground characters & ANSI blocks
+      for (let c = 0; c < safeCols; c++) {
+        const cell = line[c];
+        if (!cell) continue;
+        if (cell.isTrailByte && c > 0 && line[c - 1]?.isLeadByte) continue;
+        const isLead = cell.isLeadByte && (c + 1 < safeCols) && Boolean(line[c + 1]?.isTrailByte);
+        const x1 = snapX(c * cellW);
+        const x2 = snapX((c + (isLead ? 2 : 1)) * cellW);
+        const cellWidth = x2 - x1;
+
+        const fgVal = getCellFg(cell);
+        const fgCol = typeof fgVal === 'string' ? fgVal : (TERM_COLORS[fgVal] || '#ffffff');
+
+        if (cell.ch && cell.ch !== ' ') {
+          const trailCell = isLead ? line[c + 1] : null;
+          const splitGlyph = trailCell && (getCellFg(trailCell) !== fgVal);
+          for (let half = 0; half < (splitGlyph ? 2 : 1); half++) {
+            const halfCell = half === 0 ? cell : trailCell;
+            if (splitGlyph) {
+              ctx.save();
+              ctx.beginPath();
+              const cs = snapX((c + half) * cellW);
+              const ce = snapX((c + half + 1) * cellW);
+              ctx.rect(cs, y1, ce - cs, cellHeight);
+              ctx.clip();
+            }
+            const halfFg = getCellFg(halfCell);
+            ctx.fillStyle = half === 0 ? fgCol
+              : (typeof halfFg === 'string' ? halfFg : (TERM_COLORS[halfFg] || '#ffffff'));
+
+            if (this.drawBoxOrBlockGlyph(ctx, cell.ch, x1, y1, cellWidth, cellHeight, cellW, dpr)) {
+              // Vector glyph rendered directly
+            } else {
+              const charW = this.getCharWidth(cell.ch, fontSize, ctx);
+              if (charW > cellWidth + 0.5) {
+                const sx = cellWidth / charW;
+                ctx.save();
+                ctx.translate(x1, centerY);
+                ctx.scale(sx, 1);
+                ctx.fillText(cell.ch, 0, 0);
+                ctx.restore();
+              } else {
+                const offsetX = Math.max(0, (cellWidth - charW) * 0.5);
+                ctx.fillText(cell.ch, x1 + offsetX, centerY);
+              }
+            }
+            if (splitGlyph) ctx.restore();
+          }
+        }
+
+        if (cell.underLine) {
+          ctx.strokeStyle = fgCol;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(x1, y2 - 1.5);
+          ctx.lineTo(x2, y2 - 1.5);
+          ctx.stroke();
+        }
+      }
+
+      ctx.restore();
+    }
+
+    try {
+      const dataUrl = canvas.toDataURL('image/png');
+      if (!dataUrl) return null;
+      return { dataUrl, width: logicalWidth, height: logicalH, rowCount };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Renders an arbitrary row range [startRow..endRow] of TermBuf to an offscreen
+   * PNG data URL at exact 80-col BBS aspect ratio, independent of whether the
+   * main terminal canvas is currently visible or hidden.
+   */
+  renderAnsiRowRangeToDataUrl(startRow, endRow, { logicalWidth = 640 } = {}) {
+    const buf = this.buf;
+    if (!buf?.lines) return null;
+    const sRow = Math.max(0, Math.floor(Number(startRow) || 0));
+    const eRow = Math.min(buf.rows - 1, Math.floor(Number(endRow) || 0));
+    if (eRow < sRow) return null;
+    const rendered = this.renderCellRowsToDataUrl(buf.lines.slice(sRow, eRow + 1), {
+      cols: buf.cols,
+      logicalWidth,
+    });
+    if (!rendered) return null;
+    return { ...rendered, startRow: sRow, endRow: eRow };
+  }
+
   destroy() {
+    this.touchGestures?.destroy?.();
     if (this.blinkTimer) clearInterval(this.blinkTimer);
     if (this.blacklistListener) blacklistManager.removeListener(this.blacklistListener);
   }

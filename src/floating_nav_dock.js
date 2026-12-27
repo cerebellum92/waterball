@@ -122,8 +122,10 @@ export class FloatingNavDock {
     enabled = true,
     collapsed = false,
     canFitWindow = false,
+    showKeyboardToggle = false,
     onSendAction = null,
     onFitWindow = null,
+    onToggleKeyboard = null,
     onFocusTerminal = null,
     onCollapsedChange = null,
   } = {}) {
@@ -131,8 +133,10 @@ export class FloatingNavDock {
     this.enabled = enabled !== false;
     this.collapsed = Boolean(collapsed);
     this.canFitWindow = Boolean(canFitWindow);
+    this.showKeyboardToggle = Boolean(showKeyboardToggle);
     this.onSendAction = onSendAction;
     this.onFitWindow = onFitWindow;
+    this.onToggleKeyboard = onToggleKeyboard;
     this.onFocusTerminal = onFocusTerminal;
     this.onCollapsedChange = onCollapsedChange;
 
@@ -207,6 +211,34 @@ export class FloatingNavDock {
       panel.appendChild(fitBtn);
     }
 
+    if (this.showKeyboardToggle) {
+      const kbdDivider = document.createElement('div');
+      kbdDivider.className = 'floating-nav-divider';
+      panel.appendChild(kbdDivider);
+
+      const kbdBtn = document.createElement('button');
+      kbdBtn.type = 'button';
+      kbdBtn.className = 'floating-nav-btn floating-nav-kbd-btn';
+      kbdBtn.dataset.action = 'keyboard';
+      kbdBtn.title = '切換系統鍵盤';
+      kbdBtn.setAttribute('aria-label', '切換系統鍵盤');
+
+      const kbdIcon = document.createElement('span');
+      kbdIcon.className = 'floating-nav-icon';
+      kbdIcon.textContent = '⌨️';
+
+      const kbdLabel = document.createElement('span');
+      kbdLabel.className = 'floating-nav-label';
+      kbdLabel.textContent = '鍵盤';
+
+      kbdBtn.append(kbdIcon, kbdLabel);
+      kbdBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.onToggleKeyboard?.();
+      });
+      panel.appendChild(kbdBtn);
+    }
+
     const collapseBtn = document.createElement('button');
     collapseBtn.type = 'button';
     collapseBtn.className = 'floating-nav-collapse-btn';
@@ -255,12 +287,13 @@ export class FloatingNavDock {
   update({
     isSplit = false,
     isMobile = false,
+    allowOnTouch = false,
     isConnected = false,
     containerEl = null,
     canvasEl = null,
   } = {}) {
     if (!this.rootEl) return;
-    if (!this.enabled || isSplit || isMobile || !containerEl) {
+    if (!this.enabled || isSplit || (isMobile && !allowOnTouch) || !containerEl) {
       this.rootEl.classList.add('hidden');
       return;
     }

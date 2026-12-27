@@ -7,12 +7,14 @@ export class ImeController {
     tabManager,
     onSendData,
     getModalOpenStates,
+    isTouchDevice = false,
   }) {
     this.imeInput = imeInput;
     this.terminalContainer = terminalContainer;
     this.tabManager = tabManager;
     this.onSendData = onSendData || (() => {});
     this.getModalOpenStates = getModalOpenStates || (() => false);
+    this.isTouchDevice = Boolean(isTouchDevice);
 
     this.isComposing = false;
 
@@ -22,9 +24,17 @@ export class ImeController {
   initEventListeners() {
     if (!this.imeInput) return;
 
-    // Click on terminal container focuses IME input
+    // Click on terminal container focuses IME input (on touch, only on text-input screens like login/compose)
     if (this.terminalContainer) {
       this.terminalContainer.addEventListener('click', (e) => {
+        if (this.isTouchDevice) {
+          const activeTab = this.tabManager?.getActiveTab?.();
+          const bbsState = activeTab?.view?.getBbsState?.() || 'unknown';
+          if (activeTab?.isConnected && (bbsState === 'compose' || bbsState === 'unknown')) {
+            this.focusTerminal(true, { allowSoftKeyboard: true });
+          }
+          return;
+        }
         if (e.target?.closest?.('#welcome-connect-bar')) return;
         this.focusTerminal(true);
       });
@@ -32,6 +42,7 @@ export class ImeController {
 
     // Window click outside interactive elements returns focus to terminal
     window.addEventListener('click', (e) => {
+      if (this.isTouchDevice) return;
       if (this.getModalOpenStates()) return;
       if (
         e.target.closest('#settings-modal') ||
@@ -48,6 +59,9 @@ export class ImeController {
         e.target.closest('#article-monitor-modal') ||
         e.target.closest('#welcome-connect-bar') ||
         e.target.closest('#quick-connect-popover') ||
+        e.target.closest('#ipad-bottom-dock') ||
+        e.target.closest('#board-filter-bar') ||
+        e.target.closest('#floating-nav-dock') ||
         e.target.closest('#toolbar') ||
         e.target.closest('#tab-bar')
       ) {
@@ -121,8 +135,9 @@ export class ImeController {
     });
   }
 
-  focusTerminal(force = false) {
+  focusTerminal(force = false, { allowSoftKeyboard = false } = {}) {
     if (this.getModalOpenStates()) return;
+    if (this.isTouchDevice && !allowSoftKeyboard) return;
 
     if (!force) {
       if (
@@ -143,6 +158,16 @@ export class ImeController {
     if (this.imeInput) {
       this.imeInput.focus();
     }
+  }
+
+  toggleSoftKeyboard() {
+    if (!this.imeInput) return false;
+    if (document.activeElement === this.imeInput) {
+      this.imeInput.blur();
+      return false;
+    }
+    this.focusTerminal(true, { allowSoftKeyboard: true });
+    return true;
   }
 
   updateImeBubble(text = '') {

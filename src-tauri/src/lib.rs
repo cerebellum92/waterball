@@ -9,7 +9,9 @@ mod linux_notification;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Manager, State, Window, WindowEvent};
+use tauri::{AppHandle, Manager, State};
+#[cfg(desktop)]
+use tauri::{Window, WindowEvent};
 use telnet::{BbsCharset, BbsConnection, ConnectionStatusPayload};
 
 pub struct StartupState {
@@ -26,19 +28,22 @@ impl StartupState {
     }
 }
 
-fn reveal_main_window(app: &AppHandle, startup: &StartupState) {
-    if startup.revealed.swap(true, Ordering::SeqCst) {
+fn reveal_main_window(_app: &AppHandle, _startup: &StartupState) {
+    if _startup.revealed.swap(true, Ordering::SeqCst) {
         return;
     }
-    if let Some(main_window) = app.get_webview_window("main") {
-        if startup.pending_maximize.swap(false, Ordering::SeqCst) {
-            let _ = main_window.maximize();
+    #[cfg(desktop)]
+    {
+        if let Some(main_window) = _app.get_webview_window("main") {
+            if _startup.pending_maximize.swap(false, Ordering::SeqCst) {
+                let _ = main_window.maximize();
+            }
+            let _ = main_window.show();
+            let _ = main_window.set_focus();
         }
-        let _ = main_window.show();
-        let _ = main_window.set_focus();
-    }
-    if let Some(splash_window) = app.get_webview_window("splashscreen") {
-        let _ = splash_window.close();
+        if let Some(splash_window) = _app.get_webview_window("splashscreen") {
+            let _ = splash_window.close();
+        }
     }
 }
 
@@ -80,48 +85,44 @@ impl WindowState {
         }
     }
 
-    fn apply_geometry_to(&self, _window: &tauri::WebviewWindow) {
-        #[cfg(desktop)]
-        {
-            use tauri::{LogicalPosition, LogicalSize, Position, Size};
-            if self.is_maximized {
-                return;
-            }
-            if self.width >= 400.0 && self.height >= 300.0 {
-                let _ = _window.set_size(Size::Logical(LogicalSize {
-                    width: self.width,
-                    height: self.height,
-                }));
-            }
-            if let (Some(x), Some(y)) = (self.x, self.y) {
-                if x >= 0.0 && y >= 0.0 && x < 10000.0 && y < 10000.0 {
-                    let _ = _window.set_position(Position::Logical(LogicalPosition { x, y }));
-                }
+    #[cfg(desktop)]
+    fn apply_geometry_to(&self, window: &tauri::WebviewWindow) {
+        use tauri::{LogicalPosition, LogicalSize, Position, Size};
+        if self.is_maximized {
+            return;
+        }
+        if self.width >= 400.0 && self.height >= 300.0 {
+            let _ = window.set_size(Size::Logical(LogicalSize {
+                width: self.width,
+                height: self.height,
+            }));
+        }
+        if let (Some(x), Some(y)) = (self.x, self.y) {
+            if x >= 0.0 && y >= 0.0 && x < 10000.0 && y < 10000.0 {
+                let _ = window.set_position(Position::Logical(LogicalPosition { x, y }));
             }
         }
     }
 }
 
-fn save_current_window_state(_window: &Window) {
-    #[cfg(desktop)]
-    {
-        let scale = _window.scale_factor().unwrap_or(1.0);
-        let size = match _window.outer_size() {
-            Ok(size) => size,
-            Err(_) => return,
-        };
-        let position = _window.outer_position().ok();
-        let is_maximized = _window.is_maximized().unwrap_or(false);
-        let state = WindowState {
-            width: f64::from(size.width) / scale,
-            height: f64::from(size.height) / scale,
-            x: position.map(|pos| f64::from(pos.x) / scale),
-            y: position.map(|pos| f64::from(pos.y) / scale),
-            is_maximized,
-        };
-        if state.width >= 400.0 && state.height >= 300.0 {
-            state.save(&_window.app_handle());
-        }
+#[cfg(desktop)]
+fn save_current_window_state(window: &Window) {
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let size = match window.outer_size() {
+        Ok(size) => size,
+        Err(_) => return,
+    };
+    let position = window.outer_position().ok();
+    let is_maximized = window.is_maximized().unwrap_or(false);
+    let state = WindowState {
+        width: f64::from(size.width) / scale,
+        height: f64::from(size.height) / scale,
+        x: position.map(|pos| f64::from(pos.x) / scale),
+        y: position.map(|pos| f64::from(pos.y) / scale),
+        is_maximized,
+    };
+    if state.width >= 400.0 && state.height >= 300.0 {
+        state.save(&window.app_handle());
     }
 }
 
@@ -406,12 +407,19 @@ async fn set_remember_window_state(
 }
 
 #[tauri::command]
-async fn set_always_on_top(app: AppHandle, always_on_top: bool) -> Result<bool, String> {
-    if let Some(window) = app.get_webview_window("main") {
-        window.set_always_on_top(always_on_top).map_err(|e| e.to_string())?;
-        Ok(always_on_top)
-    } else {
-        Err("找不到主視窗".to_string())
+async fn set_always_on_top(_app: AppHandle, _always_on_top: bool) -> Result<bool, String> {
+    #[cfg(desktop)]
+    {
+        if let Some(window) = _app.get_webview_window("main") {
+            window.set_always_on_top(_always_on_top).map_err(|e| e.to_string())?;
+            return Ok(_always_on_top);
+        } else {
+            return Err("找不到主視窗".to_string());
+        }
+    }
+    #[cfg(not(desktop))]
+    {
+        Ok(false)
     }
 }
 
@@ -1244,62 +1252,76 @@ pub fn run() {
         remember_window_state: remember_window_state.clone(),
     };
 
-    tauri::Builder::default()
+    #[cfg(not(desktop))]
+    let _ = remember_window_state;
+
+    #[cfg_attr(not(desktop), allow(unused_mut))]
+    let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(app_state)
-        .manage(StartupState::new())
-        .on_window_event(move |window, event| {
-            if matches!(event, WindowEvent::CloseRequested { .. }) {
-                if window.label() == "main" {
-                    if let Ok(remember) = remember_window_state.lock() {
-                        if *remember {
-                            save_current_window_state(window);
+        .plugin(tauri_plugin_notification::init());
+
+    #[cfg(desktop)]
+    {
+        builder = builder
+            .plugin(tauri_plugin_process::init())
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .on_window_event(move |window, event| {
+                if matches!(event, WindowEvent::CloseRequested { .. }) {
+                    if window.label() == "main" {
+                        if let Ok(remember) = remember_window_state.lock() {
+                            if *remember {
+                                save_current_window_state(window);
+                            }
+                        }
+                    } else if window.label() == "splashscreen" {
+                        let startup = window.app_handle().state::<StartupState>();
+                        if !startup.revealed.load(Ordering::SeqCst) {
+                            window.app_handle().exit(0);
                         }
                     }
-                } else if window.label() == "splashscreen" {
-                    let startup = window.app_handle().state::<StartupState>();
-                    if !startup.revealed.load(Ordering::SeqCst) {
-                        window.app_handle().exit(0);
-                    }
                 }
-            }
-        })
-        .setup(|app| {
+            });
+    }
+
+    builder
+        .manage(app_state)
+        .manage(StartupState::new())
+        .setup(|_app| {
             #[cfg(target_os = "linux")]
-            linux_notification::register_click_handler(app.handle())?;
+            linux_notification::register_click_handler(_app.handle())?;
 
             #[cfg(all(desktop, debug_assertions))]
             if std::env::var_os("WATERBALL_OPEN_DEVTOOLS").is_some() {
-                if let Some(window) = app.get_webview_window("main") {
+                if let Some(window) = _app.get_webview_window("main") {
                     window.open_devtools();
                 }
             }
 
-            if let Some(window) = app.get_webview_window("main") {
-                if let Some(state) = WindowState::load(app.handle()) {
-                    state.apply_geometry_to(&window);
-                    if state.is_maximized {
-                        app.state::<StartupState>()
-                            .pending_maximize
-                            .store(true, Ordering::SeqCst);
+            #[cfg(desktop)]
+            {
+                if let Some(window) = _app.get_webview_window("main") {
+                    if let Some(state) = WindowState::load(_app.handle()) {
+                        state.apply_geometry_to(&window);
+                        if state.is_maximized {
+                            _app.state::<StartupState>()
+                                .pending_maximize
+                                .store(true, Ordering::SeqCst);
+                        }
                     }
                 }
-            }
 
-            // Failsafe: ensure main window never stays permanently hidden if frontend stalls.
-            let handle = app.handle().clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(8));
-                let handle_for_main = handle.clone();
-                let _ = handle.run_on_main_thread(move || {
-                    let startup = handle_for_main.state::<StartupState>();
-                    reveal_main_window(&handle_for_main, &startup);
+                // Failsafe: ensure main window never stays permanently hidden if frontend stalls.
+                let handle = _app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(8));
+                    let handle_for_main = handle.clone();
+                    let _ = handle.run_on_main_thread(move || {
+                        let startup = handle_for_main.state::<StartupState>();
+                        reveal_main_window(&handle_for_main, &startup);
+                    });
                 });
-            });
+            }
 
             #[cfg(target_os = "macos")]
             {

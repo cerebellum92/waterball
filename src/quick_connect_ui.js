@@ -77,6 +77,13 @@ export function shouldShowWelcomeConnectBar({ isCollapsed, status, isSplit, dism
   return Boolean(isCollapsed && status === 'disconnected' && !isSplit && !dismissed);
 }
 
+/**
+ * Determines whether the quick-connect popover can be opened in the current layout/state.
+ */
+export function canOpenQuickConnectPopover({ isCollapsed, isMobile, status } = {}) {
+  return Boolean(isCollapsed || (isMobile && status === 'connected'));
+}
+
 export class QuickConnectUI {
   constructor({
     pillEl = null,
@@ -84,6 +91,9 @@ export class QuickConnectUI {
     dotEl = null,
     labelEl = null,
     menuBtnEl = null,
+    mobilePillEl = null,
+    mobileDotEl = null,
+    mobileLabelEl = null,
     popoverEl = null,
     welcomeBarEl = null,
     welcomeSelectEl = null,
@@ -103,6 +113,9 @@ export class QuickConnectUI {
     this.dotEl = dotEl;
     this.labelEl = labelEl;
     this.menuBtnEl = menuBtnEl;
+    this.mobilePillEl = mobilePillEl;
+    this.mobileDotEl = mobileDotEl;
+    this.mobileLabelEl = mobileLabelEl;
     this.popoverEl = popoverEl;
     this.welcomeBarEl = welcomeBarEl;
     this.welcomeSelectEl = welcomeSelectEl;
@@ -146,6 +159,11 @@ export class QuickConnectUI {
       this.togglePopover();
     });
 
+    this.mobilePillEl?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.togglePopover();
+    });
+
     const stopBubble = (e) => e.stopPropagation();
     this.popoverEl?.addEventListener('click', stopBubble);
     this.popoverEl?.addEventListener('dblclick', stopBubble);
@@ -182,7 +200,11 @@ export class QuickConnectUI {
       this.onOutsidePointerDown = (e) => {
         if (!this.popoverOpen) return;
         const target = e.target;
-        if (this.popoverEl?.contains?.(target) || this.pillEl?.contains?.(target)) {
+        if (
+          this.popoverEl?.contains?.(target)
+          || this.pillEl?.contains?.(target)
+          || this.mobilePillEl?.contains?.(target)
+        ) {
           return;
         }
         this.closePopover();
@@ -219,7 +241,7 @@ export class QuickConnectUI {
     this.lastTabId = tabId;
     this.lastTabStatus = status;
 
-    if (!isCollapsed && this.popoverOpen) {
+    if (!canOpenQuickConnectPopover(state) && this.popoverOpen) {
       this.closePopover();
     }
 
@@ -259,6 +281,24 @@ export class QuickConnectUI {
     }
     if (this.menuBtnEl) {
       this.menuBtnEl.setAttribute('aria-expanded', this.popoverOpen ? 'true' : 'false');
+    }
+
+    if (this.mobilePillEl?.dataset) {
+      this.mobilePillEl.dataset.state = status;
+    }
+    if (this.mobileDotEl) {
+      this.mobileDotEl.className = status === 'connected'
+        ? 'status-dot connected'
+        : status === 'connecting'
+          ? 'status-dot connecting'
+          : 'status-dot';
+    }
+    if (this.mobileLabelEl) {
+      this.mobileLabelEl.textContent = info.shortLabel;
+    }
+    if (this.mobilePillEl) {
+      this.mobilePillEl.setAttribute('aria-expanded', this.popoverOpen ? 'true' : 'false');
+      this.mobilePillEl.title = `目前連線：${info.displayName} (${info.address}) — 點擊管理連線或切換站台`;
     }
 
     if (this.popoverOpen) {
@@ -341,12 +381,13 @@ export class QuickConnectUI {
   openPopover() {
     if (!this.popoverEl || !this.doc) return;
     const state = this.readState();
-    if (!state.isCollapsed) return;
+    if (!canOpenQuickConnectPopover(state)) return;
     const info = resolveTargetSiteInfo(state.address, state.bookmarks);
     this.popoverOpen = true;
     this.renderPopover(state, info);
     this.popoverEl.classList.remove('hidden');
     this.menuBtnEl?.setAttribute('aria-expanded', 'true');
+    this.mobilePillEl?.setAttribute('aria-expanded', 'true');
     this.positionPopover();
   }
 
@@ -355,6 +396,7 @@ export class QuickConnectUI {
     this.popoverOpen = false;
     this.popoverEl?.classList.add('hidden');
     this.menuBtnEl?.setAttribute('aria-expanded', 'false');
+    this.mobilePillEl?.setAttribute('aria-expanded', 'false');
   }
 
   togglePopover() {
@@ -462,7 +504,9 @@ export class QuickConnectUI {
     const footerBtn = doc.createElement('button');
     footerBtn.type = 'button';
     footerBtn.className = 'qc-item qc-item-footer';
-    footerBtn.textContent = '✏️ 自訂位址（展開連線列）';
+    footerBtn.textContent = (state.isMobile && state.status === 'connected')
+      ? '🔗 展開位址列（檢視／切換編碼）'
+      : '✏️ 自訂位址（展開連線列）';
     footerBtn.addEventListener('click', () => {
       this.closePopover();
       this.onExpandAndFocusAddress();
@@ -473,20 +517,26 @@ export class QuickConnectUI {
   }
 
   positionPopover() {
-    if (!this.popoverEl || !this.pillEl?.getBoundingClientRect) return;
-    const rect = this.pillEl.getBoundingClientRect();
+    const state = this.readState();
+    const anchorEl = (state.isMobile && !state.isCollapsed && this.mobilePillEl?.getBoundingClientRect)
+      ? this.mobilePillEl
+      : this.pillEl;
+    if (!this.popoverEl || !anchorEl?.getBoundingClientRect) return;
+    const rect = anchorEl.getBoundingClientRect();
     const vw = this.win?.innerWidth || 1024;
     const vh = this.win?.innerHeight || 768;
     const popWidth = Math.min(280, Math.max(200, vw - 16));
     const popHeight = this.popoverEl.offsetHeight || 260;
 
-    const rightAlignedLeft = rect.right - popWidth;
-    const left = Math.round(Math.max(8, Math.min(vw - popWidth - 8, rightAlignedLeft)));
-    const top = Math.round(Math.max(8, Math.min(vh - popHeight - 8, rect.bottom + 6)));
+    const alignedLeft = rect.left < vw / 2 ? rect.left : rect.right - popWidth;
+    const left = Math.round(Math.max(8, Math.min(vw - popWidth - 8, alignedLeft)));
+    const top = Math.round(Math.max(8, Math.min(vh - Math.min(popHeight, vh - 16) - 8, rect.bottom + 6)));
+    const maxHeight = Math.max(140, vh - top - 12);
 
     if (this.popoverEl.style) {
       this.popoverEl.style.left = `${left}px`;
       this.popoverEl.style.top = `${top}px`;
+      this.popoverEl.style.setProperty?.('--qc-max-height', `${Math.round(maxHeight)}px`);
     }
   }
 }

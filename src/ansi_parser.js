@@ -325,14 +325,30 @@ export class AnsiParser {
           }
 
           if (ch >= '@' && ch <= '~') {
-            if (rawBig5 && ch !== 'm') decodedText += this.flushPendingBig5Lead();
-            const rawParams = this.esc ? this.esc.split(';') : [];
+            const hasIntermediate = /[\x20-\x2f]/.test(this.esc);
+            const hasPrivatePrefix = /^[<=>?]/.test(this.esc);
+            if (rawBig5 && !(ch === 'm' && !hasIntermediate && !hasPrivatePrefix)) {
+              decodedText += this.flushPendingBig5Lead();
+            }
+            if (hasIntermediate) {
+              // Discard ECMA-48 CSI sequences containing intermediate bytes (0x20-0x2F)
+              // so they cannot misfire standard handlers (e.g. m, H, r, s, u).
+              this.state = AnsiParser.STATE_TEXT;
+              this.esc = '';
+              break;
+            }
+
             let firstChar = '';
-            if (rawParams[0]) {
-              if (rawParams[0].charAt(0) < '0' || rawParams[0].charAt(0) > '9') {
-                firstChar = rawParams[0].charAt(0);
-                rawParams[0] = rawParams[0].slice(1);
-              }
+            let paramBody = this.esc;
+            if (hasPrivatePrefix) {
+              firstChar = this.esc.charAt(0);
+              paramBody = this.esc.slice(1);
+            }
+
+            if (!/^[0-9;]*$/.test(paramBody)) {
+              this.state = AnsiParser.STATE_TEXT;
+              this.esc = '';
+              break;
             }
 
             if (firstChar && ch !== 'h' && ch !== 'l') {
@@ -341,6 +357,7 @@ export class AnsiParser {
               break;
             }
 
+            const rawParams = paramBody ? paramBody.split(';') : [];
             const params = [];
             if (rawParams.length === 0) {
               params.push(0);

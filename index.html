@@ -20,6 +20,11 @@
         <span id="mobile-tab-count">1</span>
         <span id="mobile-tab-unread-dot" class="mobile-tab-unread-dot hidden"></span>
       </button>
+      <button type="button" id="mobile-connect-pill" class="mobile-connect-pill" title="已連線站台 — 點擊管理連線或切換書籤" aria-haspopup="menu" aria-expanded="false">
+        <span id="mobile-connect-dot" class="status-dot connected"></span>
+        <span id="mobile-connect-label" class="mobile-connect-label">PTT</span>
+        <span class="mobile-connect-caret" aria-hidden="true">▾</span>
+      </button>
       <div id="address-bar">
         <select id="bookmarks-select" title="常用站台書籤">
           <option value="" disabled selected>⭐ 常用書籤...</option>
@@ -39,6 +44,7 @@
         </select>
         <button id="connect-btn" class="tb-btn-primary">連線</button>
         <button id="disconnect-btn" class="tb-btn-danger hidden">斷線</button>
+        <button type="button" id="mobile-address-collapse-btn" class="mobile-address-collapse-btn" title="收合位址列" aria-label="收合位址列">▲</button>
       </div>
 
       <div id="toolbar-actions">
@@ -89,6 +95,9 @@
         <button id="add-bookmark-btn" class="tb-btn" title="將目前位址加入書籤">
           <span class="tb-icon">⭐</span><span class="tb-label">存書籤</span>
         </button>
+        <button id="mobile-shell-toggle-btn" class="tb-btn mobile-shell-toggle-btn" title="切換 App 卡片模式 / 原始終端畫面">
+          <span class="tb-icon">🖥️</span><span class="tb-label">終端</span>
+        </button>
         <button id="settings-btn" class="tb-btn" title="設定中心">
           <span class="tb-icon">⚙️</span><span class="tb-label">設定</span>
         </button>
@@ -115,6 +124,7 @@
           </div>
         </div>
       </div>
+      <div id="mobile-toolbar-fixed-end" class="mobile-toolbar-fixed-end"></div>
     </div>
     <button id="floating-expand-btn" class="floating-toolbar-toggle" title="展開功能列 (Alt+B)" aria-label="展開功能列">
       <span>▼ 功能列</span>
@@ -130,8 +140,27 @@
         aria-label="Terminal Input"
       ></textarea>
     </div>
-    <div id="floating-nav-dock" class="floating-nav-dock hidden" aria-label="滑鼠快捷導覽列"></div>
+    <div id="mobile-bbs-shell" class="mobile-bbs-shell hidden" role="region" aria-label="行動版 BBS 介面"></div>
+    <div id="mobile-shell-prompt-bar" class="mobile-shell-prompt-bar hidden" role="region" aria-label="快捷確認列"></div>
+    <div id="mobile-editor-bar" class="mobile-editor-bar hidden" role="toolbar" aria-label="終端編輯器快捷鍵">
+      <button type="button" class="mobile-editor-btn is-primary" data-action="ctrl-x">💾 完成 (^X)</button>
+      <button type="button" class="mobile-editor-btn" data-action="enter">↵ Enter</button>
+      <button type="button" class="mobile-editor-btn" data-action="ctrl-y">⌫ 刪行 (^Y)</button>
+      <button type="button" class="mobile-editor-btn" data-action="esc">Esc</button>
+      <button type="button" id="mobile-editor-kbd-btn" class="mobile-editor-btn">⌨️ 收起</button>
+    </div>
+    <div id="mobile-otp-bar" class="mobile-otp-bar hidden" role="region" aria-label="兩步驟驗證快捷列">
+      <div id="mobile-otp-label" class="mobile-otp-label">🔐 偵測到兩步驟驗證碼輸入畫面</div>
+      <div class="mobile-otp-actions">
+        <button type="button" id="mobile-otp-paste-submit-btn" class="mobile-otp-btn is-primary">📋 貼上並送出</button>
+        <button type="button" id="mobile-otp-paste-only-btn" class="mobile-otp-btn">📋 僅貼上</button>
+        <button type="button" id="mobile-otp-kbd-btn" class="mobile-otp-btn">⌨️ 鍵盤</button>
+      </div>
+    </div>
     <div id="board-filter-bar" class="board-filter-bar hidden" role="region" aria-label="看板快速篩選列"></div>
+    <div id="ipad-bottom-dock" class="ipad-bottom-dock hidden" role="region" aria-label="觸控操作列"></div>
+    <button type="button" id="ipad-dock-restore-btn" class="ipad-dock-restore-btn hidden" title="顯示橫向輔助瀏覽列" aria-label="顯示橫向輔助瀏覽列">▴ 輔助列</button>
+    <div id="floating-nav-dock" class="floating-nav-dock hidden" aria-label="滑鼠快捷導覽列"></div>
     <div id="welcome-connect-bar" class="welcome-connect-bar hidden" role="region" aria-label="快速連線控制列">
       <div class="welcome-connect-target">
         <span class="welcome-connect-prefix">目標站台</span>
@@ -157,14 +186,18 @@
         <button id="modal-close-btn" class="close-btn" title="關閉 (ESC)">&times;</button>
       </div>
       <div class="modal-body">
-        <div class="settings-tabs">
-          <button class="tab-btn active" data-tab="tab-bookmarks">⭐ 站台書籤管理</button>
-          <button class="tab-btn" data-tab="tab-connection">⏱️ 連線與防閒置</button>
-          <button class="tab-btn" data-tab="tab-keyboard">⌨️ 鍵盤與滑鼠</button>
-          <button class="tab-btn" data-tab="tab-display">🎨 顯示與主題</button>
-          <button class="tab-btn" data-tab="tab-user-tags">🏷️ 鄉民標籤管理</button>
-          <button class="tab-btn" data-tab="tab-blacklist">🚫 黑名單管理</button>
-          <button class="tab-btn" data-tab="tab-about">ℹ️ 關於與致謝</button>
+        <div class="settings-tabs" role="tablist" aria-label="設定分類">
+          <div class="settings-tab-row is-front-row" data-tab-row="0">
+            <button type="button" role="tab" aria-selected="true" class="tab-btn active" data-tab="tab-bookmarks"><span class="tab-label-full">⭐ 站台書籤管理</span><span class="tab-label-short">⭐ 書籤</span></button>
+            <button type="button" role="tab" aria-selected="false" class="tab-btn" data-tab="tab-connection"><span class="tab-label-full">⏱️ 連線與防閒置</span><span class="tab-label-short">⏱️ 連線</span></button>
+            <button type="button" role="tab" aria-selected="false" class="tab-btn" data-tab="tab-keyboard"><span class="tab-label-full">⌨️ 鍵盤與滑鼠</span><span class="tab-label-short">⌨️ 操控</span></button>
+            <button type="button" role="tab" aria-selected="false" class="tab-btn" data-tab="tab-display"><span class="tab-label-full">🎨 顯示與主題</span><span class="tab-label-short">🎨 顯示</span></button>
+          </div>
+          <div class="settings-tab-row" data-tab-row="1">
+            <button type="button" role="tab" aria-selected="false" class="tab-btn" data-tab="tab-user-tags"><span class="tab-label-full">🏷️ 鄉民標籤管理</span><span class="tab-label-short">🏷️ 標籤</span></button>
+            <button type="button" role="tab" aria-selected="false" class="tab-btn" data-tab="tab-blacklist"><span class="tab-label-full">🚫 黑名單管理</span><span class="tab-label-short">🚫 黑名單</span></button>
+            <button type="button" role="tab" aria-selected="false" class="tab-btn" data-tab="tab-about"><span class="tab-label-full">ℹ️ 關於與致謝</span><span class="tab-label-short">ℹ️ 關於</span></button>
+          </div>
         </div>
         <div class="settings-content">
           <!-- Tab 1: Bookmarks -->
@@ -185,6 +218,10 @@
                 <input type="password" id="bm-input-pass" placeholder="自動登入密碼 (選填)" />
                 <button id="bm-btn-add" class="btn-primary" style="flex-shrink: 0;">加入書籤</button>
               </div>
+              <div class="add-box-inputs ios-only-row">
+                <input type="text" id="bm-input-totp" placeholder="2FA 驗證金鑰 / otpauth:// (選填，僅存本機 Face ID 安全晶片)" autocomplete="off" autocapitalize="off" spellcheck="false" />
+              </div>
+              <p class="hint ios-only-row">僅存於本機 iOS Face ID 安全晶片，不上傳 iCloud 或任何伺服器，只在記憶體算出 6 碼送往 BBS。</p>
             </div>
             <div id="secure-vault-status-bar" style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; padding: 7px 12px; background: rgba(56, 139, 253, 0.1); border: 1px solid rgba(56, 139, 253, 0.25); border-radius: 6px; font-size: 11.5px; color: var(--text-secondary);">
               <span style="display: flex; align-items: center; gap: 6px;">
@@ -217,6 +254,13 @@
                 <option value="120">120 秒 (2 分鐘)</option>
                 <option value="180">180 秒 (3 分鐘)</option>
               </select>
+            </div>
+            <div class="form-group ios-only-block">
+              <label class="checkbox-label">
+                <input type="checkbox" id="setting-ios-auto-reconnect" checked />
+                <span>意外斷線時顯示 Face ID 重連確認提示（自動填入帳密與 2FA）</span>
+              </label>
+              <p class="hint">僅在連線中意外斷線（如鎖螢幕或網路中斷）時跳出確認框；首次開啟 App 或主動離站登出時不會自動跳出。</p>
             </div>
             <div class="form-group" style="margin-top: 14px; border-top: 1px solid var(--border-color); padding-top: 14px;">
               <label class="checkbox-label">
@@ -279,6 +323,28 @@
                 <option value="none">停用（交由瀏覽器預設行為）</option>
               </select>
               <p class="hint">攔截滑鼠側鍵（上一頁 / 下一頁鍵）改送出 BBS 翻頁或進出控制鍵，避免瀏覽器意外返回上一頁。</p>
+            </div>
+            <div class="form-group">
+              <label for="setting-touch-swipe-direction">觸控滑動方向（iPhone / iPad）：</label>
+              <select id="setting-touch-swipe-direction">
+                <option value="arrow" selected>與方向鍵一致（上滑上頁／下滑下頁／左滑返回／右滑進入）</option>
+                <option value="natural">自然捲動（上滑下頁／下滑上頁／右滑返回／左滑進入）</option>
+              </select>
+              <p class="hint">同步套用至終端機滑動、雙指切換分頁、好讀版返回手勢與相簿左右切換圖片。</p>
+            </div>
+            <div class="form-group">
+              <label class="checkbox-label">
+                <input type="checkbox" id="setting-mobile-auto-reader" checked />
+                <span>iPhone 小螢幕點擊文章時自動以「圖文好讀版」開啟</span>
+              </label>
+              <p class="hint">在手機直立／窄螢幕點擊看板文章即自動開啟好讀版，返回時自動回到文章列表；閱讀中隨時可一鍵切回原始終端機畫面。</p>
+            </div>
+            <div class="form-group">
+              <label class="checkbox-label">
+                <input type="checkbox" id="setting-mobile-app-mode" checked />
+                <span>iPhone 小螢幕啟用「App 卡片模式」（分頁文章列表＋按鈕化選單）</span>
+              </label>
+              <p class="hint">以一頁一頁的原生按鈕與卡片呈現主選單、看板與文章列表，零捲動卡頓；隨時可點右上角按鈕切換回原始終端機畫面。</p>
             </div>
             <div class="form-group">
               <label class="checkbox-label">
@@ -579,7 +645,7 @@
             <div class="about-hero">
               <div class="about-logo">💧</div>
               <div class="about-title">Waterball (水球)</div>
-              <div class="about-ver" id="about-app-ver">版本 v0.1.16 &bull; 開源授權 GPL-3.0</div>
+              <div class="about-ver" id="about-app-ver">版本 v0.1.17 &bull; 開源授權 GPL-3.0</div>
               <div class="about-desc" id="about-app-desc">
                 新世代跨平台 BBS 終端連線客戶端 (macOS / Windows / Linux / Chromebook)
                 <br>
@@ -1283,6 +1349,10 @@
 
   <!-- Global Terminal Context Menu (右鍵選單) -->
   <div id="terminal-context-menu" class="context-menu hidden">
+    <div class="context-menu-item hidden" id="ctx-paste">📋 貼上</div>
+    <div class="context-menu-item hidden" id="ctx-paste-enter">⏎ 貼上並送出 (Enter)</div>
+    <div class="context-menu-item hidden" id="ctx-send-enter">↵ 送出 Enter</div>
+    <div class="context-menu-separator hidden" id="ctx-paste-sep"></div>
     <div class="context-menu-item" id="ctx-copy">📋 複製選取文字 (Cmd+C / Ctrl+C)</div>
     <div class="context-menu-item" id="ctx-copy-ansi">🎨 複製含色彩 ANSI 代碼</div>
     <div class="context-menu-item" id="ctx-search-google">🔍 Google 搜尋此文字</div>
@@ -1400,7 +1470,7 @@
         <div class="update-version-card">
           <div>
             <div class="update-ver-label">目前版本</div>
-            <div id="update-modal-current-ver" class="update-ver-tag current">v0.1.16</div>
+            <div id="update-modal-current-ver" class="update-ver-tag current">v0.1.17</div>
           </div>
           <div class="update-ver-arrow">➔</div>
           <div>
@@ -1490,6 +1560,23 @@
           </div>
         </div>
         <div id="saved-articles-list" class="saved-articles-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- iOS Face ID Passive-Disconnect Reconnect Confirmation Modal -->
+  <div id="ios-reconnect-confirm-modal" class="modal-backdrop ios-reconnect-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ios-reconnect-title">
+    <div class="modal-dialog ios-reconnect-dialog">
+      <div class="ios-reconnect-header">
+        <span class="ios-reconnect-icon" aria-hidden="true">🔐</span>
+        <h3 id="ios-reconnect-title" class="ios-reconnect-title">偵測到連線中斷</h3>
+      </div>
+      <p id="ios-reconnect-message" class="ios-reconnect-message"></p>
+      <div id="ios-reconnect-meta" class="ios-reconnect-meta"></div>
+      <div id="ios-reconnect-return-hint" class="ios-reconnect-return-hint hidden"></div>
+      <div class="ios-reconnect-actions">
+        <button type="button" id="ios-reconnect-cancel-btn" class="btn-secondary ios-reconnect-btn">不用了</button>
+        <button type="button" id="ios-reconnect-confirm-btn" class="btn-primary ios-reconnect-btn ios-reconnect-btn-primary">🔐 Face ID 重新連線</button>
       </div>
     </div>
   </div>
